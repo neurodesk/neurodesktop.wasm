@@ -381,6 +381,7 @@ export interface LocalModelSettingsModelLike {
 
 export interface LocalChatManagerLike {
   readonly activeProvider?: string;
+  readonly _activeProvider?: string;
   readonly _agentConfig?: {
     model?: unknown;
     providerInfo?: { id?: string } | null;
@@ -697,6 +698,9 @@ function getRemoteCompletionBlockReason(
   if (!settingsModel) return undefined;
   const existingController = getInstalledPluginSettingsController(settingsModel);
   existingController?.syncFromImmutablePluginData(settingsModel, false);
+  if (existingController?.uncertainLocalCompletionLock) {
+    return "Blocked remote completion dispatch: durable settings state is uncertain after a failed Local routing save.";
+  }
   const knownLocalIds = existingController?.knownLocalProviderIds;
 
   // 1. Optimistic memory check
@@ -997,69 +1001,74 @@ function isLocalConfiguredForAllChats(
 
   const activeId = settingsModel.config?.defaultProvider;
   const list = getSettingsProviders(settingsModel);
-  const durableProviders = existingController?.hasVerifiedDurableSnapshot
-    ? existingController.lastDurableProviders
-    : [];
-  const durableDefault = existingController?.hasVerifiedDurableSnapshot
-    ? existingController.lastDurableDefaultProvider
-    : undefined;
+  const hasVerified = Boolean(existingController?.hasVerifiedDurableSnapshot);
+  const durableProviders = hasVerified ? existingController!.lastDurableProviders : [];
+  const durableDefault = hasVerified ? existingController!.lastDurableDefaultProvider : undefined;
   const rs = settingsModel._settings as ObservableRawSettings | null | undefined;
   const pluginId = rs?.id ?? rs?.plugin?.id;
-  const immutableUser =
-    !existingController?.hasVerifiedDurableSnapshot
-      ? (rs?.plugin?.data?.user ??
-        (pluginId ? rs?.registry?.plugins?.[pluginId]?.data?.user : undefined))
-      : undefined;
+  const immutableUser = !hasVerified
+    ? (rs?.plugin?.data?.user ??
+      (pluginId ? rs?.registry?.plugins?.[pluginId]?.data?.user : undefined))
+    : undefined;
+  const hasImmutableUser = Boolean(immutableUser && typeof immutableUser === "object");
   const userProviders =
-    immutableUser && Array.isArray(immutableUser.providers)
-      ? (immutableUser.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+    hasImmutableUser && Array.isArray(immutableUser!.providers)
+      ? (immutableUser!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
       : [];
   const userDefault =
-    immutableUser && typeof immutableUser.defaultProvider === "string"
-      ? immutableUser.defaultProvider
+    hasImmutableUser && typeof immutableUser!.defaultProvider === "string"
+      ? immutableUser!.defaultProvider
       : undefined;
-  const baselineProviders =
-    existingController && !existingController.hasVerifiedDurableSnapshot
-      ? existingController.unverifiedBaselineProviders
-      : [];
-  const baselineDefault =
-    existingController && !existingController.hasVerifiedDurableSnapshot
-      ? existingController.unverifiedBaselineDefaultProvider
-      : undefined;
+  const hasBaseline = Boolean(existingController && !hasVerified);
+  const baselineProviders = hasBaseline ? existingController!.unverifiedBaselineProviders : [];
+  const baselineDefault = hasBaseline
+    ? existingController!.unverifiedBaselineDefaultProvider
+    : undefined;
   const composite = rs?.composite;
-  const persistedProviders = Array.isArray(composite?.providers)
-    ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
-    : [];
+  const hasComposite = Boolean(composite && typeof composite === "object");
+  const persistedProviders =
+    hasComposite && Array.isArray(composite!.providers)
+      ? (composite!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+      : [];
   const persistedDefault =
-    typeof composite?.defaultProvider === "string" ? composite.defaultProvider : undefined;
+    hasComposite && typeof composite!.defaultProvider === "string"
+      ? composite!.defaultProvider
+      : undefined;
 
   // Fail-safe for remote dispatch blocking:
-  // 1. Treat an ID as local whenever ANY matching entry is `neurodesk-browser-local` (or when
-  //    the ID is a dangling reference to a previously known local provider whose fallback default
-  //    save is still pending or failed).
+  // 1. Treat an ID as local whenever ANY active snapshot maps it to `neurodesk-browser-local`
+  //    (or when the ID is dangling in an active snapshot and still in `knownLocalProviderIds`).
+  //    Never test empty/inactive unverified arrays once a verified snapshot exists so a
+  //    reassigned historical local ID does not block a legitimate remote per-chat override.
   // 2. Also treat routing as local while durable, immutable `plugin.data.user`, startup baseline,
-  //    or composite state still routes default chat to a local provider so an unpersisted splice or
-  //    pending remote switch never opens a remote dispatch window before durable confirmation.
+  //    composite, or an unresolved Local save (`uncertainLocalChatLock`) indicates Local routing.
   const isLocalIdAnywhere = (id: string | undefined): boolean =>
     isLocalIdInProviders(id, list, knownLocalIds) ||
-    isLocalIdInProviders(id, durableProviders, knownLocalIds) ||
-    isLocalIdInProviders(id, userProviders, knownLocalIds) ||
-    isLocalIdInProviders(id, baselineProviders, knownLocalIds) ||
-    isLocalIdInProviders(id, persistedProviders, knownLocalIds);
+    (hasVerified && isLocalIdInProviders(id, durableProviders, knownLocalIds)) ||
+    (hasImmutableUser && isLocalIdInProviders(id, userProviders, knownLocalIds)) ||
+    (hasBaseline && isLocalIdInProviders(id, baselineProviders, knownLocalIds)) ||
+    (hasComposite && isLocalIdInProviders(id, persistedProviders, knownLocalIds));
 
   const defaultIsLocal =
+    Boolean(existingController?.uncertainLocalChatLock) ||
     isLocalIdInProviders(activeId, list, knownLocalIds) ||
-    isLocalIdInProviders(durableDefault, durableProviders, knownLocalIds) ||
-    isLocalIdInProviders(userDefault, userProviders, knownLocalIds) ||
-    isLocalIdInProviders(baselineDefault, baselineProviders, knownLocalIds) ||
-    isLocalIdInProviders(persistedDefault, persistedProviders, knownLocalIds);
+    (hasVerified && isLocalIdInProviders(durableDefault, durableProviders, knownLocalIds)) ||
+    (hasImmutableUser && isLocalIdInProviders(userDefault, userProviders, knownLocalIds)) ||
+    (hasBaseline && isLocalIdInProviders(baselineDefault, baselineProviders, knownLocalIds)) ||
+    (hasComposite && isLocalIdInProviders(persistedDefault, persistedProviders, knownLocalIds));
   if (!defaultIsLocal) return false;
   if (runtime?.hasUntrackedManagers?.()) return false;
   const managers = runtime?.getLiveManagers?.() ?? [];
   for (const mgr of managers) {
-    // A manager with no per-chat override (`!mgr.activeProvider`) follows the default provider,
-    // which is already proven local above (even if optimistic `activeId` has a pending remote switch).
-    if (mgr.activeProvider && !isLocalIdAnywhere(mgr.activeProvider)) return false;
+    // Real Jupyternaut `AgentManager.activeProvider` is a getter returning
+    // `this._activeProvider || this._settingsModel.config.defaultProvider`. Read `_activeProvider`
+    // when present so a default-following manager (`_activeProvider === ""`) does not appear to
+    // have an explicit remote override during a pending `setActiveProvider(remote)` switch.
+    const explicitOverride =
+      "_activeProvider" in mgr
+        ? (mgr as { _activeProvider?: string })._activeProvider
+        : mgr.activeProvider;
+    if (explicitOverride && !isLocalIdAnywhere(explicitOverride)) return false;
   }
   return true;
 }
@@ -1235,6 +1244,7 @@ type PendingDirectOp =
   | {
       readonly kind: "direct-providers";
       readonly submittedProviders: LocalModelProviderConfigLike[];
+      effectiveBaselineProviders?: LocalModelProviderConfigLike[];
       executedAgainstDuplicate: boolean;
       status: "pending" | "succeeded" | "failed";
     }
@@ -1262,6 +1272,8 @@ interface PluginSettingsController {
   hasVerifiedDurableSnapshot: boolean;
   dirtyAfterFailure: boolean;
   rawContaminated: boolean;
+  uncertainLocalChatLock: boolean;
+  uncertainLocalCompletionLock: boolean;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
   lastSeenPluginData: PluginDataSnapshot | undefined;
@@ -1561,6 +1573,32 @@ function cloneFieldPatchMap(
   return out;
 }
 
+function stripFailedPlainObject(
+  targetObj: Record<string, unknown>,
+  failedObj: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(targetObj)) {
+    if (!(k in failedObj)) {
+      out[k] = cloneJsonValue(val);
+      continue;
+    }
+    const failedVal = failedObj[k];
+    if (stableJsonEqual(val, failedVal)) {
+      continue;
+    }
+    if (isPlainRecord(val) && isPlainRecord(failedVal)) {
+      const nested = stripFailedPlainObject(val, failedVal);
+      if (Object.keys(nested).length > 0) {
+        out[k] = nested;
+      }
+      continue;
+    }
+    out[k] = cloneJsonValue(val);
+  }
+  return out;
+}
+
 function stripFailedObjectPatch(
   target: Map<string, FieldPatch>,
   failed: ReadonlyMap<string, FieldPatch>,
@@ -1570,12 +1608,17 @@ function stripFailedObjectPatch(
     if (!failedPatch) continue;
     if (patch.kind === "delete" && failedPatch.kind === "delete") {
       target.delete(k);
-    } else if (
-      patch.kind === "set" &&
-      failedPatch.kind === "set" &&
-      stableJsonEqual(patch.value, failedPatch.value)
-    ) {
-      target.delete(k);
+    } else if (patch.kind === "set" && failedPatch.kind === "set") {
+      if (stableJsonEqual(patch.value, failedPatch.value)) {
+        target.delete(k);
+      } else if (isPlainRecord(patch.value) && isPlainRecord(failedPatch.value)) {
+        const stripped = stripFailedPlainObject(patch.value, failedPatch.value);
+        if (Object.keys(stripped).length === 0) {
+          target.delete(k);
+        } else {
+          target.set(k, { kind: "set", value: stripped });
+        }
+      }
     } else if (patch.kind === "merge" && failedPatch.kind === "merge") {
       stripFailedObjectPatch(patch.nested, failedPatch.nested);
       if (patch.nested.size === 0) {
@@ -1589,21 +1632,29 @@ function stripFailedProviderDelta(
   delta: ProviderDelta,
   failed: ProviderDelta,
 ): ProviderDelta {
-  const failedAddedIds = new Set<string>();
+  const failedAddedById = new Map<string, LocalModelProviderConfigLike>();
   for (const entry of failed.added) {
     if (entry && typeof entry.id === "string") {
-      failedAddedIds.add(entry.id);
+      failedAddedById.set(entry.id, entry);
     }
   }
-  const added = delta.added.filter((entry) => {
-    if (entry && typeof entry.id === "string" && failedAddedIds.has(entry.id)) {
-      return false;
+  const added: LocalModelProviderConfigLike[] = [];
+  for (const entry of delta.added) {
+    if (entry && typeof entry.id === "string" && failedAddedById.has(entry.id)) {
+      const failedEntry = failedAddedById.get(entry.id)!;
+      if (stableJsonEqual(entry, failedEntry)) {
+        // Pure unchanged carry-forward of a failed addition: drop it so unrelated edits succeed.
+        continue;
+      }
+      throw new Error(
+        `Aborted Jupyternaut provider addition for "${entry.id}" after an earlier concurrent addition with the same ID failed.`,
+      );
     }
     if (failed.added.some((f) => stableJsonEqual(entry, f))) {
-      return false;
+      continue;
     }
-    return true;
-  });
+    added.push(entry);
+  }
   const removedIds = new Set<string>();
   for (const id of delta.removedIds) {
     if (!failed.removedIds.has(id)) {
@@ -1864,6 +1915,10 @@ function ensurePluginSettingsController(
       : undefined;
   let activeManagedLoadDepth = 0;
   let drainingUnmanagedSaves = false;
+  let committedLoadEpoch = 0;
+  let startedManagedOpEpoch = 0;
+  const verifiedStoragePluginData = new WeakSet<PluginDataSnapshot>();
+  let hasWrappedInternalLoad = false;
   const runManagedReload = async (targetPluginId: string): Promise<unknown> => {
     if (!origReload) return undefined;
     activeManagedLoadDepth += 1;
@@ -1892,6 +1947,8 @@ function ensurePluginSettingsController(
     hasVerifiedDurableSnapshot: !canReload && !initialRawMismatch,
     dirtyAfterFailure: initialRawMismatch,
     rawContaminated: initialRawMismatch,
+    uncertainLocalChatLock: false,
+    uncertainLocalCompletionLock: false,
     latestSettingsModel: settingsModel,
     latestRawSettings: rawSettings,
     // Record any pre-existing unverified plugin.data object so `syncFromImmutablePluginData`
@@ -2071,12 +2128,31 @@ function ensurePluginSettingsController(
     controller.modelDuplicateChain = undefined;
   };
 
+  const reconcileKnownLocalIds = (
+    list: ReadonlyArray<LocalModelProviderConfigLike>,
+  ): void => {
+    const presentIds = new Set<string>();
+    const localIds = new Set<string>();
+    for (const p of list) {
+      if (!p || typeof p.id !== "string") continue;
+      presentIds.add(p.id);
+      if (p.provider === BROWSER_LOCAL_PROVIDER_ID) {
+        localIds.add(p.id);
+        controller.knownLocalProviderIds.add(p.id);
+      }
+    }
+    for (const id of presentIds) {
+      if (!localIds.has(id)) {
+        controller.knownLocalProviderIds.delete(id);
+      }
+    }
+  };
+
   /**
    * Derives durable checkpoints from immutable persisted `plugin.data.user` whenever
-   * `SettingRegistry._load()` replaces `plugins[pluginId].data`, and composes schema defaults
-   * (e.g. `parameters.temperature`, `parameters.maxTurns`) into `lastModelMemoryProviders` ONLY
-   * when `_config.providers` has actually swapped to `currentData.composite.providers` (or on an
-   * explicit `force` reload with no intervening writes).
+   * `SettingRegistry._load()` loads a verified storage-backed payload (never promoting an
+   * uncommitted `registry.load(id, true)` force-transform of mutable `raw`!), and composes
+   * schema defaults into `lastModelMemoryProviders` when `_config.providers` swaps.
    */
   const syncFromImmutablePluginData = (
     model: LocalModelSettingsModelLike,
@@ -2087,17 +2163,21 @@ function ensurePluginSettingsController(
     if (!currentData) return false;
 
     const dataIsNew = currentData !== controller.lastSeenPluginData;
+    const isStorageBacked =
+      !hasWrappedInternalLoad || force || verifiedStoragePluginData.has(currentData);
     const hasImmutableUser = Boolean(currentData.user && typeof currentData.user === "object");
     const durableSource = hasImmutableUser ? currentData.user! : currentData.composite;
     const sourceProviders = Array.isArray(durableSource?.providers)
       ? (durableSource.providers as ReadonlyArray<LocalModelProviderConfigLike>)
       : [];
 
-    if (force || dataIsNew) {
+    if (force || (dataIsNew && isStorageBacked)) {
       const hadVerifiedBefore = controller.hasVerifiedDurableSnapshot;
       const prevDurableProviders = controller.lastDurableProviders;
       controller.lastSeenPluginData = currentData;
       controller.hasVerifiedDurableSnapshot = true;
+      controller.uncertainLocalChatLock = false;
+      controller.uncertainLocalCompletionLock = false;
       // Release initial unverified provider copies/credentials once a verified checkpoint exists.
       controller.unverifiedBaselineProviders = [];
       controller.unverifiedBaselineDefaultProvider = undefined;
@@ -2108,7 +2188,7 @@ function ensurePluginSettingsController(
         controller.lastDurableRaw = raw;
       }
       const nextDurableProviders = sourceProviders.map(cloneProviderEntry);
-      recordKnownLocalIds(nextDurableProviders);
+      reconcileKnownLocalIds(nextDurableProviders);
       if (!hadVerifiedBefore || !deepJsonEqual(prevDurableProviders, nextDurableProviders)) {
         controller.providersDurableEpoch += 1;
       }
@@ -2147,14 +2227,14 @@ function ensurePluginSettingsController(
       currentCompositeProviders !== undefined &&
       currentCompositeProviders !== controller.lastSeenModelCompositeProviders;
 
-    if (force || (modelIsOnCurrentComposite && compositeIsNewForMemory)) {
+    if (force || (isStorageBacked && modelIsOnCurrentComposite && compositeIsNewForMemory)) {
       controller.lastSeenModelCompositeProviders = currentCompositeProviders;
       controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
       controller.modelDuplicateChain = undefined;
       return true;
     }
 
-    return dataIsNew;
+    return dataIsNew && isStorageBacked;
   };
   controller.syncFromImmutablePluginData = syncFromImmutablePluginData;
 
@@ -2165,6 +2245,8 @@ function ensurePluginSettingsController(
     const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
     const hadVerifiedBefore = controller.hasVerifiedDurableSnapshot;
     controller.hasVerifiedDurableSnapshot = true;
+    controller.uncertainLocalChatLock = false;
+    controller.uncertainLocalCompletionLock = false;
     controller.unverifiedBaselineProviders = [];
     controller.unverifiedBaselineDefaultProvider = undefined;
     controller.unverifiedBaselineCompleterProvider = undefined;
@@ -2182,7 +2264,7 @@ function ensurePluginSettingsController(
       const sourceProviders = compositeProviders ?? modelProviders;
       const prevDurableProviders = controller.lastDurableProviders;
       const nextDurableProviders = sourceProviders.map(cloneProviderEntry);
-      recordKnownLocalIds(nextDurableProviders);
+      reconcileKnownLocalIds(nextDurableProviders);
       if (!hadVerifiedBefore || !deepJsonEqual(prevDurableProviders, nextDurableProviders)) {
         controller.providersDurableEpoch += 1;
       }
@@ -2327,6 +2409,7 @@ function ensurePluginSettingsController(
             !controller.hasPendingRegistrySave() &&
             currentData &&
             currentData !== pluginDataBeforeSettle &&
+            (!hasWrappedInternalLoad || verifiedStoragePluginData.has(currentData)) &&
             !hasRawRoutingMismatch(rs)
           ) {
             controller.durabilityUncertain = false;
@@ -2344,6 +2427,10 @@ function ensurePluginSettingsController(
         controller.rawContaminated = true;
         controller.dirtyAfterFailure = true;
         controller.syncedWithDurable = false;
+        if (controller.knownLocalProviderIds.size > 0) {
+          controller.uncertainLocalChatLock = true;
+          controller.uncertainLocalCompletionLock = true;
+        }
         notifyDurabilityStatusIfChanged();
       },
     );
@@ -2506,10 +2593,15 @@ function ensurePluginSettingsController(
             controller.dirtyAfterFailure = true;
             controller.durabilityUncertain = true;
             controller.syncedWithDurable = false;
+            if (controller.knownLocalProviderIds.size > 0) {
+              controller.uncertainLocalChatLock = true;
+              controller.uncertainLocalCompletionLock = true;
+            }
           }
           syncFromImmutablePluginData(controller.latestSettingsModel, false);
           notifyDurabilityStatusIfChanged();
         }
+        startedManagedOpEpoch += 1;
 
         if (duplicateIdAtCall !== undefined) {
           if (controller.hasVerifiedDurableSnapshot) {
@@ -2728,7 +2820,8 @@ function ensurePluginSettingsController(
 
             let succeededBase: LocalModelProviderConfigLike[];
             if (lastSucceededOp?.kind === "direct-providers") {
-              succeededBase = lastSucceededOp.submittedProviders;
+              succeededBase =
+                lastSucceededOp.effectiveBaselineProviders ?? lastSucceededOp.submittedProviders;
             } else if (lastSucceededOp?.kind === "remove-providers") {
               succeededBase = [];
             } else {
@@ -2763,44 +2856,55 @@ function ensurePluginSettingsController(
                 throw new Error(conflictMsg);
               }
             } else {
-              let directDelta = computeProviderDelta(succeededBase, submittedProvidersAtCall);
-              for (let i = 0; i < directPendingPredecessors.length; i++) {
-                const pred = directPendingPredecessors[i];
-                const isFailedDirect =
-                  pred.kind === "direct-providers" && pred.status === "failed";
-                const isSupersededPreUploadDirect =
-                  pred.kind === "direct-providers" &&
-                  pred.status === "succeeded" &&
-                  lastSucceededOp?.kind === "upload" &&
-                  i < lastSucceededIdx;
-                if (!isFailedDirect && !isSupersededPreUploadDirect) continue;
-                let predBase = directDurableSnapshotAtCall;
-                for (let j = i - 1; j >= 0; j--) {
-                  const earlier = directPendingPredecessors[j];
-                  if (earlier.status !== "succeeded") continue;
-                  if (earlier.kind === "direct-providers") {
-                    predBase = earlier.submittedProviders;
-                    break;
-                  }
-                  if (earlier.kind === "remove-providers") {
-                    predBase = [];
-                    break;
-                  }
-                  if (earlier.kind === "upload") {
-                    predBase = directDurableSnapshotAtCall;
-                    break;
-                  }
-                }
-                if (findDuplicateProviderId(predBase) === undefined) {
-                  const supersededDelta = computeProviderDelta(predBase, pred.submittedProviders);
-                  directDelta = stripFailedProviderDelta(directDelta, supersededDelta);
-                }
-              }
               try {
+                let directDelta = computeProviderDelta(succeededBase, submittedProvidersAtCall);
+                for (let i = 0; i < directPendingPredecessors.length; i++) {
+                  const pred = directPendingPredecessors[i];
+                  const isFailedDirect =
+                    pred.kind === "direct-providers" && pred.status === "failed";
+                  const isSupersededPreUploadDirect =
+                    pred.kind === "direct-providers" &&
+                    pred.status === "succeeded" &&
+                    lastSucceededOp?.kind === "upload" &&
+                    i < lastSucceededIdx;
+                  if (!isFailedDirect && !isSupersededPreUploadDirect) continue;
+                  let predBase = directDurableSnapshotAtCall;
+                  for (let j = i - 1; j >= 0; j--) {
+                    const earlier = directPendingPredecessors[j];
+                    if (earlier.status !== "succeeded") continue;
+                    if (earlier.kind === "direct-providers") {
+                      predBase =
+                        earlier.effectiveBaselineProviders ?? earlier.submittedProviders;
+                      break;
+                    }
+                    if (earlier.kind === "remove-providers") {
+                      predBase = [];
+                      break;
+                    }
+                    if (earlier.kind === "upload") {
+                      predBase = directDurableSnapshotAtCall;
+                      break;
+                    }
+                  }
+                  if (findDuplicateProviderId(predBase) === undefined) {
+                    const supersededDelta = computeProviderDelta(predBase, pred.submittedProviders);
+                    directDelta = stripFailedProviderDelta(directDelta, supersededDelta);
+                  }
+                }
                 effectiveValue = applyProviderDelta(
                   controller.lastDurableProviders,
                   directDelta,
                 );
+                if (myDirectOp && myDirectOp.kind === "direct-providers") {
+                  try {
+                    myDirectOp.effectiveBaselineProviders = applyProviderDelta(
+                      succeededBase,
+                      directDelta,
+                    );
+                  } catch {
+                    myDirectOp.effectiveBaselineProviders = submittedProvidersAtCall;
+                  }
+                }
               } catch (err) {
                 if (controller.hasVerifiedDurableSnapshot) {
                   restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
@@ -2843,6 +2947,59 @@ function ensurePluginSettingsController(
           controller.durabilityUncertain = true;
           if (myDirectOp) {
             myDirectOp.status = "failed";
+          }
+          // `SettingRegistry._save` commits `connector.save()` BEFORE `connector.fetch()`, so a
+          // failure here may mean Local routing IS already committed to durable storage while
+          // memory reverts to Remote. Retain conservative local dispatch locks until a verified
+          // storage reload confirms the true durable routing!
+          const idMayBeLocal = (id: unknown): boolean => {
+            if (typeof id !== "string" || id.length === 0) return false;
+            return (
+              isLocalIdInProviders(
+                id,
+                getSettingsProviders(controller.latestSettingsModel),
+                controller.knownLocalProviderIds,
+              ) ||
+              isLocalIdInProviders(
+                id,
+                controller.lastDurableProviders,
+                controller.knownLocalProviderIds,
+              )
+            );
+          };
+          if (key === "__upload__") {
+            controller.uncertainLocalChatLock = true;
+            controller.uncertainLocalCompletionLock = true;
+          } else if (key === "defaultProvider" && idMayBeLocal(effectiveValue)) {
+            controller.uncertainLocalChatLock = true;
+            controller.uncertainLocalCompletionLock = true;
+          } else if (
+            key === "activeCompleterProvider" &&
+            (effectiveValue === undefined || effectiveValue === "" || idMayBeLocal(effectiveValue))
+          ) {
+            controller.uncertainLocalCompletionLock = true;
+          } else if (
+            key === "useSameProviderForChatAndCompleter" &&
+            effectiveValue !== false &&
+            (idMayBeLocal(controller.latestSettingsModel.config?.defaultProvider) ||
+              idMayBeLocal(controller.lastDurableDefaultProvider))
+          ) {
+            controller.uncertainLocalCompletionLock = true;
+          } else if (key === "providers" && Array.isArray(effectiveValue)) {
+            const effList = effectiveValue as ReadonlyArray<LocalModelProviderConfigLike>;
+            const defId =
+              controller.latestSettingsModel.config?.defaultProvider ??
+              controller.lastDurableDefaultProvider;
+            const compId =
+              controller.latestSettingsModel.config?.activeCompleterProvider ??
+              controller.lastDurableCompleterProvider;
+            if (isLocalIdInProviders(defId, effList, controller.knownLocalProviderIds)) {
+              controller.uncertainLocalChatLock = true;
+              controller.uncertainLocalCompletionLock = true;
+            }
+            if (isLocalIdInProviders(compId, effList, controller.knownLocalProviderIds)) {
+              controller.uncertainLocalCompletionLock = true;
+            }
           }
           if (controller.hasVerifiedDurableSnapshot && typeof controller.lastDurableRaw === "string") {
             try {
@@ -2937,10 +3094,13 @@ function ensurePluginSettingsController(
       };
     }
     const trustedLoadPayloads = new WeakSet<object>();
+    const forceTransformPayloads = new WeakSet<object>();
     let hasWrappedConnectorFetch = false;
+    let origConnectorFetchBound: ((targetPlugin: string) => Promise<unknown>) | undefined;
     if (registry.connector && typeof registry.connector.fetch === "function") {
       hasWrappedConnectorFetch = true;
       const origConnectorFetch = registry.connector.fetch.bind(registry.connector);
+      origConnectorFetchBound = origConnectorFetch;
       registry.connector.fetch = async (targetPlugin: string) => {
         if (targetPlugin !== pluginId) {
           return origConnectorFetch(targetPlugin);
@@ -2959,28 +3119,55 @@ function ensurePluginSettingsController(
     if (typeof registry._transform === "function") {
       const origTransform = registry._transform.bind(registry);
       registry._transform = async (phase: string, plugin: unknown) => {
-        const wasTrusted =
+        const isForceInput =
           phase === "fetch" &&
           Boolean(
             plugin &&
               typeof plugin === "object" &&
               (plugin as { id?: unknown }).id === pluginId &&
-              (trustedLoadPayloads.has(plugin as object) ||
-                plugin === registry.plugins?.[pluginId]),
+              plugin === registry.plugins?.[pluginId],
+          );
+        const wasTrusted =
+          phase === "fetch" &&
+          !isForceInput &&
+          Boolean(
+            plugin &&
+              typeof plugin === "object" &&
+              (plugin as { id?: unknown }).id === pluginId &&
+              trustedLoadPayloads.has(plugin as object),
           );
         const transformed = await origTransform(phase, plugin);
-        if (wasTrusted && transformed && typeof transformed === "object") {
+        if (isForceInput && transformed && typeof transformed === "object") {
+          forceTransformPayloads.add(transformed as object);
+        } else if (wasTrusted && transformed && typeof transformed === "object") {
           trustedLoadPayloads.add(transformed as object);
         }
         return transformed;
       };
     }
     if (typeof registry._load === "function") {
-      // Guard against an unmanaged `registry.reload(pluginId)` that started BEFORE our controller
-      // attached and resolves later with a stale pre-activation snapshot (even while a managed
-      // save is in flight!): verify object provenance via `trustedLoadPayloads` instead of relying
-      // on global depth counters, and serialize a fresh durable fetch for any untrusted payload.
+      hasWrappedInternalLoad = true;
+      // Guard against:
+      // 1. Pre-install stale reloads arriving while idle, during a managed save, or during an
+      //    unmanaged save drain (discarding stale replacement fetches whose epoch was superseded).
+      // 2. Pre-install unmanaged saves deadlocking `controller.queue` by bypassing `enqueue`
+      //    whenever an unmanaged save is still in flight (`hasUnmanagedSaveInFlight`).
+      // 3. `registry.load(id, true)` force-transforms rebuilding `plugin.data` from uncommitted
+      //    `raw` — only storage-backed loads enter `verifiedStoragePluginData`.
       const origInternalLoad = registry._load.bind(registry);
+      const commitStorageBackedLoad = async (payload: {
+        id?: string;
+        raw?: string;
+        data?: PluginDataSnapshot;
+        schema?: Record<string, unknown>;
+      }) => {
+        await origInternalLoad(payload);
+        committedLoadEpoch += 1;
+        const loadedData = registry.plugins?.[pluginId]?.data;
+        if (loadedData && typeof loadedData === "object") {
+          verifiedStoragePluginData.add(loadedData);
+        }
+      };
       registry._load = async (data: {
         id?: string;
         raw?: string;
@@ -2989,30 +3176,47 @@ function ensurePluginSettingsController(
       }) => {
         const isTargetPlugin = data?.id === pluginId;
         const isForceTransformOfExisting =
-          isTargetPlugin && data === registry.plugins?.[pluginId];
+          isTargetPlugin &&
+          (data === registry.plugins?.[pluginId] ||
+            Boolean(data && typeof data === "object" && forceTransformPayloads.has(data as object)));
+        if (isForceTransformOfExisting && data && typeof data === "object") {
+          forceTransformPayloads.delete(data as object);
+        }
         const isTrustedPayload = Boolean(
           data && typeof data === "object" && trustedLoadPayloads.has(data as object),
         );
         if (isTrustedPayload && data && typeof data === "object") {
           trustedLoadPayloads.delete(data as object);
         }
+        const pluginAlreadyLoaded = Boolean(registry.plugins?.[pluginId]);
         const shouldIntercept = hasWrappedConnectorFetch
           ? isTargetPlugin &&
-            Boolean(registry.plugins?.[pluginId]) &&
+            pluginAlreadyLoaded &&
             !isForceTransformOfExisting &&
             !isTrustedPayload
           : isTargetPlugin &&
-            Boolean(registry.plugins?.[pluginId]) &&
+            pluginAlreadyLoaded &&
             !isForceTransformOfExisting &&
             activeManagedLoadDepth === 0 &&
             controller.unmanagedPendingSaves.size === 0 &&
             !controller.hasPendingRegistrySave();
         if (shouldIntercept) {
-          const runFreshLoad = async () => {
-            activeManagedLoadDepth += 1;
+          const hasUnmanagedSaveInFlight =
+            drainingUnmanagedSaves ||
+            controller.unmanagedPendingSaves.size > 0 ||
+            (controller.pendingWrites === 0 && controller.hasPendingRegistrySave());
+          const loadEpochStart = committedLoadEpoch;
+          const managedOpEpochStart = startedManagedOpEpoch;
+          const runFreshLoad = async (unserialized: boolean) => {
+            if (!unserialized) {
+              activeManagedLoadDepth += 1;
+            }
             try {
-              if (typeof registry.connector?.fetch === "function") {
-                const fresh = await registry.connector.fetch(pluginId);
+              const fetchFn = unserialized
+                ? (origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector))
+                : registry.connector?.fetch?.bind(registry.connector);
+              if (typeof fetchFn === "function") {
+                const fresh = await fetchFn(pluginId);
                 if (fresh === undefined) {
                   throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
                 }
@@ -3023,7 +3227,17 @@ function ensurePluginSettingsController(
                 if (transformed && typeof transformed === "object") {
                   trustedLoadPayloads.delete(transformed as object);
                 }
-                await origInternalLoad(
+                if (
+                  unserialized &&
+                  (committedLoadEpoch !== loadEpochStart ||
+                    startedManagedOpEpoch !== managedOpEpochStart ||
+                    activeManagedLoadDepth > 0)
+                ) {
+                  // A newer storage load or managed operation started/committed while this
+                  // unserialized replacement fetch was in flight; discard the stale snapshot.
+                  return;
+                }
+                await commitStorageBackedLoad(
                   transformed as {
                     id?: string;
                     raw?: string;
@@ -3034,16 +3248,21 @@ function ensurePluginSettingsController(
               } else if (origReload) {
                 await origReload(pluginId);
               } else {
-                await origInternalLoad(data);
+                await commitStorageBackedLoad(data);
               }
             } finally {
-              activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
+              if (!unserialized) {
+                activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
+              }
             }
           };
-          if (drainingUnmanagedSaves) {
-            return runFreshLoad();
+          if (hasUnmanagedSaveInFlight) {
+            return runFreshLoad(true);
           }
-          return controller.enqueue(runFreshLoad);
+          return controller.enqueue(() => runFreshLoad(false));
+        }
+        if (isTargetPlugin && !isForceTransformOfExisting) {
+          return commitStorageBackedLoad(data);
         }
         return origInternalLoad(data);
       };
@@ -3068,8 +3287,13 @@ function ensurePluginSettingsController(
                 controller.dirtyAfterFailure = true;
                 controller.durabilityUncertain = true;
                 controller.syncedWithDurable = false;
+                if (controller.knownLocalProviderIds.size > 0) {
+                  controller.uncertainLocalChatLock = true;
+                  controller.uncertainLocalCompletionLock = true;
+                }
               }
             }
+            startedManagedOpEpoch += 1;
             const epochBeforeReload = controller.writeEpoch;
             const res = await runManagedReload(targetPlugin);
             const rs =
@@ -3129,7 +3353,12 @@ function ensurePluginSettingsController(
           controller.dirtyAfterFailure = true;
           controller.durabilityUncertain = true;
           controller.syncedWithDurable = false;
+          if (controller.knownLocalProviderIds.size > 0) {
+            controller.uncertainLocalChatLock = true;
+            controller.uncertainLocalCompletionLock = true;
+          }
         }
+        startedManagedOpEpoch += 1;
         const recoveryMandatory =
           preExistingRejected ||
           controller.dirtyAfterFailure ||

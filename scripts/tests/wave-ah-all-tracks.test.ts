@@ -8567,3 +8567,674 @@ test("Wave AH Round 23 regressions: provenance-checked stale reload during manag
   await h7Comp.doGenerate();
   assert.equal(h7RemoteCalls, 2);
 });
+
+test("Wave AH Round 24 regressions: real AgentManager getter, force-transform isolation, drain replacement-fetch epoch guard, failed-fetch local lock, deadlock-free pre-install save, multi-rename rotated credential, absent nested-object rejection stripping, reassigned historical local ID override, and failed-add rejection", async (t) => {
+  const pluginId = "@jupyter-ai/jupyternaut-lite:ai-settings";
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+
+  function createDeferred() {
+    let resolve!: () => void;
+    let reject!: (err?: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function createUpstreamHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    activeCompleterProvider?: string;
+    useSameProviderForChatAndCompleter?: boolean;
+    onSave?: (callNum: number, raw: string) => Promise<void>;
+    onFetch?: (callNum: number, currentRaw: string) => Promise<string | void>;
+  }) {
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      ...(opts.activeCompleterProvider !== undefined
+        ? { activeCompleterProvider: opts.activeCompleterProvider }
+        : {}),
+      useSameProviderForChatAndCompleter: opts.useSameProviderForChatAndCompleter ?? true,
+      providers: structuredClone(opts.initialProviders),
+    };
+    const schema = {
+      type: "object",
+      properties: {
+        defaultProvider: { type: "string", default: "" },
+        activeCompleterProvider: { type: "string" },
+        useSameProviderForChatAndCompleter: { type: "boolean", default: true },
+        toolsEnabled: { type: "boolean", default: true },
+        providers: { type: "array", default: [] },
+      },
+    };
+    const plugins: Record<
+      string,
+      {
+        id: string;
+        schema: Record<string, unknown>;
+        raw: string;
+        data: { composite: Record<string, unknown>; user: Record<string, unknown> };
+      }
+    > = {
+      [pluginId]: {
+        id: pluginId,
+        schema,
+        raw: JSON.stringify(durableData, null, 2),
+        data: {
+          composite: structuredClone(durableData),
+          user: structuredClone(durableData),
+        },
+      },
+    };
+    const pluginChangedSlots: Array<(sender: unknown, id: string) => void> = [];
+    const stateChangedSlots: Array<() => void> = [];
+    const _saveQueue = new Map<string, Promise<unknown>>();
+    let saveCalls = 0;
+    let fetchCalls = 0;
+
+    const model: LocalModelSettingsModelLike & {
+      _config: {
+        providers: LocalModelProviderConfigLike[];
+        defaultProvider: string;
+        activeCompleterProvider?: string;
+        useSameProviderForChatAndCompleter?: boolean;
+      };
+      _loadFromSettings: () => void;
+      stateChanged: { connect: (fn: () => void) => boolean };
+      setActiveProvider: (id: string) => Promise<void>;
+    } = {
+      _config: {
+        providers: plugins[pluginId].data.composite.providers as LocalModelProviderConfigLike[],
+        defaultProvider: opts.defaultProvider,
+        activeCompleterProvider: opts.activeCompleterProvider,
+        useSameProviderForChatAndCompleter: opts.useSameProviderForChatAndCompleter ?? true,
+      },
+      get config() {
+        return model._config;
+      },
+      get providers() {
+        return model._config.providers;
+      },
+      _settings: null as unknown as LocalModelSettingsModelLike["_settings"],
+      _loadFromSettings() {
+        const comp = plugins[pluginId].data.composite;
+        model._config = {
+          providers: (comp.providers as LocalModelProviderConfigLike[]) ?? [],
+          defaultProvider: typeof comp.defaultProvider === "string" ? comp.defaultProvider : "",
+          activeCompleterProvider:
+            typeof comp.activeCompleterProvider === "string"
+              ? comp.activeCompleterProvider
+              : undefined,
+          useSameProviderForChatAndCompleter:
+            typeof comp.useSameProviderForChatAndCompleter === "boolean"
+              ? comp.useSameProviderForChatAndCompleter
+              : true,
+        };
+      },
+      stateChanged: {
+        connect(fn: () => void) {
+          stateChangedSlots.push(fn);
+          return true;
+        },
+      },
+      async setActiveProvider(id: string) {
+        model._config.defaultProvider = id;
+        try {
+          await rawSettings.set("defaultProvider", id);
+        } catch {}
+      },
+    };
+
+    const emitPluginChanged = (id: string) => {
+      model._loadFromSettings();
+      for (const fn of [...stateChangedSlots]) fn();
+      for (const slot of [...pluginChangedSlots]) slot(registry, id);
+    };
+
+    const connector = {
+      fetch: async (id: string) => {
+        if (id !== pluginId) return undefined;
+        fetchCalls += 1;
+        const currentRaw = JSON.stringify(durableData, null, 2);
+        const overrideRaw = await opts.onFetch?.(fetchCalls, currentRaw);
+        return { id: pluginId, raw: overrideRaw ?? currentRaw, schema };
+      },
+    };
+
+    const registry = {
+      plugins,
+      _saveQueue,
+      connector,
+      validator: {
+        validateData: (
+          target: { raw?: string; data?: { composite?: Record<string, unknown>; user?: Record<string, unknown> } },
+          populate = true,
+        ) => {
+          try {
+            const parsed = JSON.parse(String(target.raw ?? "")) as Record<string, unknown>;
+            if (populate) {
+              target.data = { composite: structuredClone(parsed), user: parsed };
+            }
+            return null;
+          } catch (err) {
+            return [{ message: String(err) }];
+          }
+        },
+      },
+      pluginChanged: {
+        connect: (slot: (sender: unknown, id: string) => void) => {
+          pluginChangedSlots.push(slot);
+          return true;
+        },
+      },
+      _transform: async (_phase: string, plugin: unknown) => plugin,
+      _load: async (data: { id?: string; raw?: string }) => {
+        const id = data.id!;
+        const parsed = JSON.parse(String(data.raw ?? "{}")) as Record<string, unknown>;
+        plugins[id].raw = String(data.raw ?? "{}");
+        plugins[id].data = { composite: structuredClone(parsed), user: structuredClone(parsed) };
+      },
+      load: async (id: string, forceTransform = false) => {
+        if (forceTransform) {
+          plugins[id].data = { composite: {}, user: {} };
+          await registry._load(
+            (await registry._transform("fetch", plugins[id])) as { id?: string; raw?: string },
+          );
+          emitPluginChanged(id);
+        }
+        return rawSettings;
+      },
+      reload: async (id: string) => {
+        const fetched = await connector.fetch(id);
+        await registry._load(
+          (await registry._transform("fetch", fetched)) as { id?: string; raw?: string },
+        );
+        emitPluginChanged(id);
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        return commitRaw(id, plugins[id].raw);
+      },
+      remove: (id: string, key: string): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        delete parsed[key];
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        return commitRaw(id, plugins[id].raw);
+      },
+      upload: (id: string, raw: string): Promise<void> => {
+        plugins[id].raw = raw;
+        return commitRaw(id, raw);
+      },
+    };
+
+    const commitRaw = (id: string, snapshot: string): Promise<void> => {
+      const prev = _saveQueue.get(id) ?? Promise.resolve();
+      const queued: Promise<void> = prev
+        .catch(() => {})
+        .then(async () => {
+          saveCalls += 1;
+          await opts.onSave?.(saveCalls, snapshot);
+          durableData = JSON.parse(snapshot) as Record<string, unknown>;
+          const fetched = await connector.fetch(id);
+          await registry._load(
+            (await registry._transform("fetch", fetched)) as { id?: string; raw?: string },
+          );
+          emitPluginChanged(id);
+        });
+      _saveQueue.set(id, queued);
+      return queued.finally(() => {
+        if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+      });
+    };
+
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+      remove: (key: string) => registry.remove(pluginId, key),
+    };
+    (model as { _settings: unknown })._settings = rawSettings;
+
+    return { model, registry, getDurable: () => structuredClone(durableData) };
+  }
+
+  await t.test("P0 #1: default-following AgentManager getter stays blocked during pending remote switch", async () => {
+    const paused = createDeferred();
+    const release = createDeferred();
+    let pauseSwitch = false;
+    const h = createUpstreamHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onSave: async (_n, raw) => {
+        if (pauseSwitch && JSON.parse(raw).defaultProvider === "remote-1") {
+          paused.resolve();
+          await release.promise;
+        }
+      },
+    });
+    let remoteCalls = 0;
+    let barrier = false;
+    const mgr = {
+      _activeProvider: "",
+      get activeProvider() {
+        return this._activeProvider || h.model._config.defaultProvider;
+      },
+      setActiveProvider(id: string) {
+        this._activeProvider = id;
+      },
+    };
+    const provReg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "remote" };
+        },
+      }),
+    };
+    const runtime: LocalAiActivationRuntime = {
+      setActivationBarrier: (a) => {
+        barrier = a;
+      },
+      isActivationBarrierActive: () => barrier,
+      getLiveManagers: () => [mgr],
+    };
+    installZeroEgressProviderRegistryGuard(provReg, h.model, () => barrier, runtime);
+    const cached = provReg.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await activateBrowserLocalInSettings(h.model, qwenId, runtime);
+    mgr._activeProvider = "";
+    pauseSwitch = true;
+    const sw = h.model.setActiveProvider("remote-1");
+    await paused.promise;
+    assert.equal(mgr.activeProvider, "remote-1");
+    await assert.rejects(() => cached.doGenerate(), /Blocked remote chat dispatch/i);
+    assert.equal(remoteCalls, 0);
+    release.resolve();
+    await sw;
+    await cached.doGenerate();
+    assert.equal(remoteCalls, 1);
+  });
+
+  await t.test("P0 #2: registry.load(id, true) does not promote uncommitted remote switch into durable checkpoint", async () => {
+    const paused = createDeferred();
+    const release = createDeferred();
+    let pauseRemote = false;
+    const h = createUpstreamHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onSave: async (_n, raw) => {
+        if (pauseRemote && JSON.parse(raw).defaultProvider === "remote-1") {
+          paused.resolve();
+          await release.promise;
+          throw new Error("remote save rejected");
+        }
+      },
+    });
+    let remoteCalls = 0;
+    let barrier = false;
+    const provReg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "chat" };
+        },
+      }),
+      createCompletionModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "comp" };
+        },
+      }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg, h.model, () => barrier);
+    const chat = provReg.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const comp = provReg.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await activateBrowserLocalInSettings(h.model, qwenId, {
+      setActivationBarrier: (a) => {
+        barrier = a;
+      },
+      isActivationBarrierActive: () => barrier,
+    });
+    pauseRemote = true;
+    const saveP = h.registry.set(pluginId, "defaultProvider", "remote-1");
+    await paused.promise;
+    await h.registry.load(pluginId, true);
+    await assert.rejects(() => chat.doGenerate(), /Blocked remote chat dispatch/i);
+    await assert.rejects(() => comp.doGenerate(), /Blocked remote completion dispatch/i);
+    release.resolve();
+    await assert.rejects(() => saveP, /remote save rejected/);
+    assert.equal(h.model._config.defaultProvider, "local-1");
+    await assert.rejects(() => chat.doGenerate(), /Blocked remote chat dispatch/i);
+    await assert.rejects(() => comp.doGenerate(), /Blocked remote completion dispatch/i);
+    assert.equal(remoteCalls, 0);
+  });
+
+  await t.test("P0 #3: stale replacement fetch outliving unmanaged-save drain and activation is discarded", async () => {
+    const prePaused = createDeferred();
+    const preRelease = createDeferred();
+    const unmPaused = createDeferred();
+    const unmRelease = createDeferred();
+    const replPaused = createDeferred();
+    const replRelease = createDeferred();
+    let stage = "pre";
+    const h = createUpstreamHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onFetch: async (n, raw) => {
+        if (n === 1) {
+          const snap = raw;
+          prePaused.resolve();
+          await preRelease.promise;
+          return snap;
+        }
+        if (stage === "capture-repl") {
+          stage = "captured";
+          const snap = raw;
+          replPaused.resolve();
+          await replRelease.promise;
+          return snap;
+        }
+        return raw;
+      },
+      onSave: async (n) => {
+        if (n === 1) {
+          unmPaused.resolve();
+          await unmRelease.promise;
+        }
+      },
+    });
+    const preReloadP = h.registry.reload(pluginId);
+    await prePaused.promise;
+    const unmSaveP = h.registry.set(pluginId, "toolsEnabled", false);
+    await unmPaused.promise;
+    let remoteCalls = 0;
+    let barrier = false;
+    const provReg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "remote" };
+        },
+      }),
+      createCompletionModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "remote" };
+        },
+      }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg, h.model, () => barrier);
+    const chat = provReg.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const comp = provReg.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const actP = activateBrowserLocalInSettings(h.model, qwenId, {
+      setActivationBarrier: (a) => {
+        barrier = a;
+      },
+      isActivationBarrierActive: () => barrier,
+    });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    stage = "capture-repl";
+    preRelease.resolve();
+    await replPaused.promise;
+    unmRelease.resolve();
+    await unmSaveP;
+    await actP;
+    replRelease.resolve();
+    await preReloadP;
+    assert.equal(h.model._config.defaultProvider, "local-1");
+    assert.equal(h.getDurable().defaultProvider, "local-1");
+    await assert.rejects(() => chat.doGenerate(), /Blocked remote chat dispatch/i);
+    await assert.rejects(() => comp.doGenerate(), /Blocked remote completion dispatch/i);
+    await h.registry.set(pluginId, "toolsEnabled", true);
+    assert.equal(h.getDurable().defaultProvider, "local-1");
+    assert.equal(remoteCalls, 0);
+  });
+
+  await t.test("P0 #4: successful Local save with failed post-save fetch keeps remote chat & completion blocked", async () => {
+    let failNextFetch = false;
+    const h = createUpstreamHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onFetch: async (_n, raw) => {
+        if (failNextFetch) {
+          failNextFetch = false;
+          throw new Error("post-save fetch failed");
+        }
+        return raw;
+      },
+    });
+    let remoteCalls = 0;
+    const provReg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "remote" };
+        },
+      }),
+      createCompletionModel: () => ({
+        doGenerate: async () => {
+          remoteCalls += 1;
+          return { text: "remote" };
+        },
+      }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg, h.model, () => false);
+    const chat = provReg.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const comp = provReg.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await h.registry.set(pluginId, "toolsEnabled", true);
+    failNextFetch = true;
+    await h.model.setActiveProvider("local-1");
+    assert.equal(h.getDurable().defaultProvider, "local-1");
+    await assert.rejects(() => chat.doGenerate(), /Blocked remote chat dispatch/i);
+    await assert.rejects(() => comp.doGenerate(), /Blocked remote completion dispatch/i);
+    assert.equal(remoteCalls, 0);
+    await h.registry.reload(pluginId);
+    assert.equal(h.model._config.defaultProvider, "local-1");
+    await h.model.setActiveProvider("remote-1");
+    await chat.doGenerate();
+    await comp.doGenerate();
+    assert.equal(remoteCalls, 2);
+  });
+
+  await t.test("P1 #5: pre-install save paused in post-save fetch never deadlocks managed write across microtask timings", async () => {
+    for (let turns = 0; turns <= 6; turns++) {
+      const paused = createDeferred();
+      const release = createDeferred();
+      const h = createUpstreamHarness({
+        defaultProvider: "local-1",
+        initialProviders: [
+          { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        ],
+        onFetch: async (n, raw) => {
+          if (n === 1) {
+            paused.resolve();
+            await release.promise;
+          }
+          return raw;
+        },
+      });
+      const preSaveP = h.registry.set(pluginId, "toolsEnabled", false);
+      await paused.promise;
+      installPluginSettingsDurabilityObserver(h.model);
+      release.resolve();
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+      const managedP = h.registry.set(pluginId, "toolsEnabled", true);
+      const timeout = new Promise<never>((_, rej) =>
+        setTimeout(() => rej(new Error(`Deadlock at turns=${turns}`)), 500),
+      );
+      await Promise.race([Promise.all([preSaveP, managedP]), timeout]);
+      assert.equal(h.getDurable().toolsEnabled, true);
+    }
+  });
+
+  await t.test("P1 #6, P1 #7, P2 #8, P2 #9: second rename preserves rotated key, absent nested object strips rejected field, reassigned local ID allows remote override, and failed add rejects dependent add", async () => {
+    // P1 #6
+    const g6 = createDeferred();
+    const h6 = createUpstreamHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "p1", name: "Old", provider: "openai", model: "gpt-4", apiKey: "orig" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onSave: async (n) => {
+        if (n === 2) await g6.promise;
+        if (n === 3) throw new Error("bad cred rejected");
+      },
+    });
+    installPluginSettingsDurabilityObserver(h6.model);
+    await h6.registry.set(pluginId, "toolsEnabled", true);
+    const p6a = h6.registry.upload(
+      pluginId,
+      JSON.stringify({
+        defaultProvider: "local-1",
+        providers: [
+          { id: "p1", name: "Old", provider: "openai", model: "gpt-4", apiKey: "rotated" },
+          { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        ],
+      }),
+    );
+    const p6b = h6.registry.set(pluginId, "providers", [
+      { id: "p1", name: "Old", provider: "openai", model: "gpt-4", apiKey: "bad" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ]);
+    const p6c = h6.registry.set(pluginId, "providers", [
+      { id: "p1", name: "R1", provider: "openai", model: "gpt-4", apiKey: "bad" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ]);
+    const p6d = h6.registry.set(pluginId, "providers", [
+      { id: "p1", name: "R2", provider: "openai", model: "gpt-4", apiKey: "orig" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ]);
+    g6.resolve();
+    await p6a;
+    await assert.rejects(() => p6b, /bad cred rejected/);
+    await p6c;
+    await p6d;
+    assert.equal((h6.getDurable().providers as LocalModelProviderConfigLike[])[0].name, "R2");
+    assert.equal((h6.getDurable().providers as LocalModelProviderConfigLike[])[0].apiKey, "rotated");
+
+    // P1 #7
+    const g7 = createDeferred();
+    const h7 = createUpstreamHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "p1", name: "Old", provider: "openai", model: "gpt-4" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onSave: async (n) => {
+        if (n === 2) {
+          await g7.promise;
+          throw new Error("nested auth rejected");
+        }
+      },
+    });
+    installPluginSettingsDurabilityObserver(h7.model);
+    await h7.registry.set(pluginId, "toolsEnabled", true);
+    const p7a = h7.registry.set(pluginId, "providers", [
+      { id: "p1", name: "Old", provider: "openai", model: "gpt-4", headers: { Authorization: "rejected" } },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ]);
+    const p7b = h7.registry.set(pluginId, "providers", [
+      { id: "p1", name: "Old", provider: "openai", model: "gpt-4", headers: { Authorization: "rejected", Other: "new" } },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ]);
+    g7.resolve();
+    await assert.rejects(() => p7a, /nested auth rejected/);
+    await p7b;
+    assert.deepEqual(
+      (h7.getDurable().providers as Array<{ headers?: Record<string, string> }>)[0].headers,
+      { Other: "new" },
+    );
+
+    // P2 #8
+    const h8 = createUpstreamHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "local-1", name: "Local 1", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "local-2", name: "Local 2", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+    });
+    let h8Calls = 0;
+    const h8Reg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({
+        doGenerate: async () => {
+          h8Calls += 1;
+          return { text: "remote" };
+        },
+      }),
+    };
+    const h8Mgr = {
+      _activeProvider: "local-2",
+      get activeProvider() {
+        return this._activeProvider || h8.model._config.defaultProvider;
+      },
+    };
+    installZeroEgressProviderRegistryGuard(h8Reg, h8.model, () => false, {
+      getLiveManagers: () => [h8Mgr],
+    });
+    await h8.registry.set(pluginId, "providers", [
+      { id: "local-1", name: "Local 1", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "local-2", name: "OpenAI", provider: "openai", model: "gpt-4" },
+    ]);
+    const h8Model = h8Reg.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await h8Model.doGenerate();
+    assert.equal(h8Calls, 1);
+
+    // P2 #9
+    const g9 = createDeferred();
+    const h9 = createUpstreamHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      onSave: async (n) => {
+        if (n === 2) {
+          await g9.promise;
+          throw new Error("first add rejected");
+        }
+      },
+    });
+    installPluginSettingsDurabilityObserver(h9.model);
+    await h9.registry.set(pluginId, "toolsEnabled", true);
+    const p9a = h9.registry.set(pluginId, "providers", [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "x", name: "X", provider: "openai", model: "gpt-4", apiKey: "bad" },
+    ]);
+    const p9b = h9.registry.set(pluginId, "providers", [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "x", name: "X", provider: "openai", model: "gpt-4", apiKey: "corrected" },
+    ]);
+    g9.resolve();
+    await assert.rejects(() => p9a, /first add rejected/);
+    await assert.rejects(() => p9b, /earlier concurrent addition with the same ID failed/);
+    await h9.registry.set(pluginId, "providers", [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "x", name: "X", provider: "openai", model: "gpt-4", apiKey: "corrected" },
+    ]);
+    assert.equal(
+      (h9.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "x")?.apiKey,
+      "corrected",
+    );
+  });
+});
