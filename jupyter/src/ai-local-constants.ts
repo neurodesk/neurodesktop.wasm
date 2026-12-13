@@ -1,6 +1,10 @@
 export const BROWSER_LOCAL_PROVIDER_ID = "neurodesk-browser-local";
 export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zero Egress)";
 const isArr = Array.isArray;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyFn = (...args: any[]) => any;
+const isFn = <T>(v: T): v is [Extract<T, AnyFn>] extends [never] ? T & AnyFn : Extract<T, AnyFn> =>
+  typeof v === "function";
 const K_COMPLETER = "activeCompleterProvider" as const;
 const K_USE_SAME = "useSameProviderForChatAndCompleter" as const;
 const K_DEFAULT = "defaultProvider" as const;
@@ -528,7 +532,7 @@ function parseRawSettingsObject(
   const plugin = rs.plugin ?? (pluginId ? rs.registry?.plugins?.[pluginId] : undefined);
   const validator = rs.registry?.validator;
   const schema = plugin?.schema ?? rs.schema;
-  if (validator && typeof validator.validateData === "function" && pluginId && schema) {
+  if (validator && isFn(validator.validateData) && pluginId && schema) {
     const scratch: {
       id: string;
       raw: string;
@@ -615,7 +619,7 @@ function resolveEffectiveCompleterProvider(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
 ): LocalModelProviderConfigLike | undefined {
   if (!settingsModel) return undefined;
-  if (typeof settingsModel.getCompleterProvider === "function") {
+  if (isFn(settingsModel.getCompleterProvider)) {
     return settingsModel.getCompleterProvider();
   }
   const list = getSettingsProviders(settingsModel);
@@ -691,10 +695,10 @@ function wrapRemoteModelDispatch(
   const wrapped = new Proxy(shadow, {
     get(_shadow, prop) {
       const value = Reflect.get(targetObj, prop, targetObj);
-      if ((prop === "doGenerate" || prop === "doStream") && typeof value === "function") {
+      if ((prop === "doGenerate" || prop === "doStream") && isFn(value)) {
         return (...args: unknown[]) => runGuarded(value as (...a: unknown[]) => unknown, args);
       }
-      return typeof value === "function" ? value.bind(targetObj) : value;
+      return isFn(value) ? value.bind(targetObj) : value;
     },
     has(_shadow, prop) {
       return Reflect.has(targetObj, prop);
@@ -705,7 +709,7 @@ function wrapRemoteModelDispatch(
     getOwnPropertyDescriptor(_shadow, prop) {
       const desc = Reflect.getOwnPropertyDescriptor(targetObj, prop);
       if (!desc) return undefined;
-      if ((prop === "doGenerate" || prop === "doStream") && typeof desc.value === "function") {
+      if ((prop === "doGenerate" || prop === "doStream") && isFn(desc.value)) {
         const origFn = desc.value as (...a: unknown[]) => unknown;
         return {
           ...desc,
@@ -893,7 +897,7 @@ function registerCompletionRecoveryListener(
       const provider = ref.deref();
       if (!provider) {
         trackedProviderRefs.delete(ref);
-      } else if (!provider._model && typeof provider._updateModel === "function") {
+      } else if (!provider._model && isFn(provider._updateModel)) {
         Promise.resolve(provider._updateModel()).catch(() => {});
       }
     }
@@ -986,7 +990,7 @@ export function installZeroEgressCompletionManagerGuard(
       }
     }
 
-    if (typeof provider.fetch === "function") {
+    if (isFn(provider.fetch)) {
       const origFetch = provider.fetch.bind(provider);
       provider.fetch = async (request: unknown, context: unknown) => {
         if (isBarrierActive()) {
@@ -1007,7 +1011,7 @@ export function installZeroEgressCompletionManagerGuard(
             if (!provider._model || !isBrowserLocalLanguageModel(provider._model)) {
               return { items: [] };
             }
-          } else if (!provider._model && typeof provider._updateModel === "function") {
+          } else if (!provider._model && isFn(provider._updateModel)) {
             try {
               await provider._updateModel();
             } catch {}
@@ -1031,7 +1035,7 @@ export function installZeroEgressCompletionManagerGuard(
     if (!completionManager || typeof completionManager !== "object") return;
     const fromGetter = isArr(completionManager.inlineProviders) ? completionManager.inlineProviders : [];
     for (const p of fromGetter) guardInlineProvider(p);
-    if (completionManager._inlineProviders && typeof completionManager._inlineProviders.values === "function") {
+    if (completionManager._inlineProviders && isFn(completionManager._inlineProviders.values)) {
       for (const p of completionManager._inlineProviders.values()) guardInlineProvider(p);
     }
   };
@@ -1057,7 +1061,7 @@ export function installZeroEgressCompletionManagerGuard(
     !GUARDED_COMPLETION_MANAGERS.has(completionManager)
   ) {
     GUARDED_COMPLETION_MANAGERS.add(completionManager);
-    if (typeof completionManager.registerInlineProvider === "function") {
+    if (isFn(completionManager.registerInlineProvider)) {
       const origRegister = completionManager.registerInlineProvider.bind(completionManager);
       completionManager.registerInlineProvider = (provider: GuardableInlineCompletionProviderLike) => {
         guardInlineProvider(provider);
@@ -1125,14 +1129,14 @@ function guardLiveChatManager(
         if (beforeCheck) await beforeCheck();
         if (hasRemoteModel()) assertRemoteChatAllowed();
       };
-      if (typeof agent.stream === "function") {
+      if (isFn(agent.stream)) {
         const origStream = agent.stream.bind(agent);
         agent.stream = async (...args: unknown[]) => {
           await checkBeforeDispatch();
           return origStream(...args);
         };
       }
-      if (typeof agent.generate === "function") {
+      if (isFn(agent.generate)) {
         const origGenerate = agent.generate.bind(agent);
         agent.generate = async (...args: unknown[]) => {
           await checkBeforeDispatch();
@@ -1178,7 +1182,7 @@ function guardLiveChatManager(
         },
       });
     } catch {}
-    if (typeof mgr._rebuildAgent === "function") {
+    if (isFn(mgr._rebuildAgent)) {
       const origRebuild = mgr._rebuildAgent.bind(mgr);
       mgr._rebuildAgent = () => {
         wrapCfgModel(mgr._agentConfig as { model?: unknown } | null | undefined);
@@ -1191,7 +1195,7 @@ function guardLiveChatManager(
     }
   }
 
-  if (wrappedExistingCfg && typeof mgr._rebuildAgent === "function") {
+  if (wrappedExistingCfg && isFn(mgr._rebuildAgent)) {
     try {
       mgr._rebuildAgent();
     } catch {}
@@ -1462,7 +1466,7 @@ export function installZeroEgressProviderRegistryGuard(
     quickCheck: makeAssertRemoteChat({ ignoreStartupProbeLock: true }),
   };
 
-  if (typeof registry.createCompletionModel === "function") {
+  if (isFn(registry.createCompletionModel)) {
     const origCreateCompletion = registry.createCompletionModel.bind(registry);
     registry.createCompletionModel = (id: string, options: Record<string, unknown>) => {
       if (isBarrierActive() && id !== BROWSER_LOCAL_PROVIDER_ID) {
@@ -1493,7 +1497,7 @@ export function installZeroEgressProviderRegistryGuard(
     };
   }
 
-  if (typeof registry.createChatModel === "function") {
+  if (isFn(registry.createChatModel)) {
     const origCreateChat = registry.createChatModel.bind(registry);
     registry.createChatModel = (id: string, options: Record<string, unknown>) => {
       if (id !== BROWSER_LOCAL_PROVIDER_ID) {
@@ -2193,7 +2197,7 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
     return;
   }
   WRAPPED_REMOVE_PROVIDER_MODELS.add(settingsModel);
-  if (typeof m._loadFromSettings === "function") {
+  if (isFn(m._loadFromSettings)) {
     const origLoadFromSettings = m._loadFromSettings.bind(settingsModel);
     m._loadFromSettings = () => {
       origLoadFromSettings();
@@ -2272,7 +2276,7 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
     ) {
       liveAfterDefault[K_COMPLETER] = undefined;
       try {
-        if (typeof rs.remove === "function") {
+        if (isFn(rs.remove)) {
           await rs.remove(K_COMPLETER);
         } else {
           await rs.set(K_COMPLETER, undefined);
@@ -2300,9 +2304,9 @@ function ensurePluginSettingsController(
   const rawSettings = settingsModel._settings as ObservableRawSettings | null | undefined;
   const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
   const registry = rawSettings?.registry ?? null;
-  const wrapRegistry = Boolean(pluginId && registry && typeof registry.set === "function");
-  const canReload = Boolean(pluginId && registry && typeof registry.reload === "function");
-  const wrapRaw = !wrapRegistry && Boolean(rawSettings && typeof rawSettings.set === "function");
+  const wrapRegistry = Boolean(pluginId && registry && isFn(registry.set));
+  const canReload = Boolean(pluginId && registry && isFn(registry.reload));
+  const wrapRaw = !wrapRegistry && Boolean(rawSettings && isFn(rawSettings.set));
 
   const syncModelRuntimesInto = (ctrl: PluginSettingsController): void => {
     const rts = MODEL_RUNTIMES.get(settingsModel);
@@ -2398,7 +2402,7 @@ function ensurePluginSettingsController(
     );
   }
   const origReload =
-    canReload && registry && typeof registry.reload === "function"
+    canReload && registry && isFn(registry.reload)
       ? registry.reload.bind(registry)
       : undefined;
   let activeManagedLoadDepth = 0;
@@ -2414,7 +2418,7 @@ function ensurePluginSettingsController(
   const RECOVERY_BACKOFF_MS = [0, 0, 0, 0, 60, 300, 1500, 5000] as const;
   const RECOVERY_BACKOFF_QUIET_MS = 500;
   const nowMs = (): number =>
-    typeof performance !== "undefined" && typeof performance.now === "function"
+    typeof performance !== "undefined" && isFn(performance.now)
       ? performance.now()
       : Date.now();
   let externalSaveRecoveryScheduled = false;
@@ -2550,7 +2554,7 @@ function ensurePluginSettingsController(
       pluginId &&
       initialPluginData &&
       registry?.connector &&
-      typeof registry.connector.fetch === "function",
+      isFn(registry.connector.fetch),
   );
   const initialUncertain = initialRawMismatch || canStartupProbe;
   let writeEpoch = 0;
@@ -2706,14 +2710,14 @@ function ensurePluginSettingsController(
         const emitChanged = () => {
           const apChanged = (m as { _activeProviderChanged?: { emit?: (v: string) => void } })
             ._activeProviderChanged;
-          if (typeof apChanged?.emit === "function") {
+          if (isFn(apChanged?.emit)) {
             try {
               apChanged.emit((m as { activeProvider?: string }).activeProvider ?? "");
             } catch {}
           }
         };
         const initFn = (m as { initializeAgent?: () => Promise<unknown> }).initializeAgent;
-        if (typeof initFn === "function") {
+        if (isFn(initFn)) {
           try {
             void Promise.resolve(initFn.call(m)).then(emitChanged, () => {});
           } catch {}
@@ -3183,7 +3187,7 @@ function ensurePluginSettingsController(
     (getModel()._settings as ObservableRawSettings | null | undefined) ??
     latestRawSettings;
   const disposeIfPossible = (x: unknown): void => {
-    if (x && typeof (x as { dispose?: unknown }).dispose === "function") {
+    if (x && isFn((x as { dispose?: unknown }).dispose)) {
       (x as { dispose: () => void }).dispose();
     }
   };
@@ -3522,7 +3526,7 @@ function ensurePluginSettingsController(
       ) {
         modelCfg[K_COMPLETER] = undefined;
         const sc = (model as { stateChanged?: { emit?: (v: void) => void } }).stateChanged;
-        if (typeof sc?.emit === "function") {
+        if (isFn(sc?.emit)) {
           try {
             sc.emit(undefined);
           } catch {}
@@ -3697,7 +3701,7 @@ function ensurePluginSettingsController(
     reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, false);
 
     const loadFromSettings = (model as { _loadFromSettings?: () => void })._loadFromSettings;
-    if (typeof loadFromSettings === "function") {
+    if (isFn(loadFromSettings)) {
       try {
         loadFromSettings.call(model);
       } catch {}
@@ -4003,10 +4007,10 @@ function ensurePluginSettingsController(
   // Deliberately do NOT clear durability failure flags here (since `registry.load(id, true)` can
   // emit `pluginChanged` from in-memory `raw` without fetching from storage); only a serialized
   // `registry.reload(id)` or a successful `_save` clears durability uncertainty.
-  if (wrapRegistry && pluginId && typeof registry?.pluginChanged?.connect === "function") {
+  if (wrapRegistry && pluginId && isFn(registry?.pluginChanged?.connect)) {
     try {
       const pluginChangedSignal = registry.pluginChanged as { emit?: (id: string) => void };
-      if (typeof pluginChangedSignal.emit === "function") {
+      if (isFn(pluginChangedSignal.emit)) {
         const origEmit = pluginChangedSignal.emit.bind(pluginChangedSignal);
         pluginChangedSignal.emit = (emittedId: string) => {
           if (emittedId !== pluginId) return origEmit(emittedId);
@@ -4831,7 +4835,7 @@ function ensurePluginSettingsController(
       }
       return runSerializedWrite(key, value, (eff) => origSet.call(registry, targetPlugin, key, eff));
     };
-    if (typeof registry.remove === "function") {
+    if (isFn(registry.remove)) {
       const origRemove = registry.remove;
       registry.remove = (targetPlugin: string, key: string) => {
         if (targetPlugin !== pluginId) {
@@ -4840,7 +4844,7 @@ function ensurePluginSettingsController(
         return runSerializedWrite(key, undefined, () => origRemove.call(registry, targetPlugin, key));
       };
     }
-    if (typeof registry.upload === "function") {
+    if (isFn(registry.upload)) {
       const origUpload = registry.upload;
       registry.upload = (targetPlugin: string, raw: string) => {
         if (targetPlugin !== pluginId) {
@@ -4878,7 +4882,7 @@ function ensurePluginSettingsController(
       return next;
     };
     let hasWrappedConnectorFetch = false;
-    if (typeof registry.load === "function") {
+    if (isFn(registry.load)) {
       const origLoad = registry.load.bind(registry);
       registry.load = async (targetPlugin: string, forceTransform?: boolean) => {
         if (
@@ -4902,7 +4906,7 @@ function ensurePluginSettingsController(
       };
     }
     let inRegistryValidateSync = false;
-    if (typeof registry._validate === "function") {
+    if (isFn(registry._validate)) {
       const origValidate = registry._validate.bind(registry);
       registry._validate = (plugin: unknown) => {
         inRegistryValidateSync = true;
@@ -4913,7 +4917,7 @@ function ensurePluginSettingsController(
         }
       };
     }
-    if (typeof registry._validateData === "function") {
+    if (isFn(registry._validateData)) {
       hasWrappedValidateData = true;
       const origValidateData = registry._validateData.bind(registry);
       registry._validateData = (plugin: { id?: string; raw?: string }) => {
@@ -4927,7 +4931,7 @@ function ensurePluginSettingsController(
         return res;
       };
     }
-    if (registry.connector && typeof registry.connector.save === "function") {
+    if (registry.connector && isFn(registry.connector.save)) {
       const origConnectorSave = registry.connector.save.bind(registry.connector);
       registry.connector.save = async (targetPlugin: string, raw: string) => {
         const matchesManagedSave =
@@ -5010,7 +5014,7 @@ function ensurePluginSettingsController(
         return res;
       };
     }
-    if (registry.connector && typeof registry.connector.fetch === "function") {
+    if (registry.connector && isFn(registry.connector.fetch)) {
       hasWrappedConnectorFetch = true;
       const origConnectorFetch = registry.connector.fetch.bind(registry.connector);
       origConnectorFetchBound = origConnectorFetch;
@@ -5043,7 +5047,7 @@ function ensurePluginSettingsController(
         return fetched;
       };
     }
-    if (typeof registry._transform === "function") {
+    if (isFn(registry._transform)) {
       const origTransform = registry._transform.bind(registry);
       registry._transform = async (phase: string, plugin: unknown) => {
         const isForceInput =
@@ -5078,7 +5082,7 @@ function ensurePluginSettingsController(
         return transformed;
       };
     }
-    if (typeof registry._load === "function") {
+    if (isFn(registry._load)) {
       hasWrappedInternalLoad = true;
       const origInternalLoad = registry._load.bind(registry);
       const commitStorageBackedLoad = (
@@ -5233,7 +5237,7 @@ function ensurePluginSettingsController(
           try {
             const fetchFn =
               origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector);
-            if (typeof fetchFn === "function") {
+            if (isFn(fetchFn)) {
               const maxAttempts = unserialized ? 1 : 4;
               for (let attempt = 0; attempt < maxAttempts; attempt++) {
                 const attemptSaveCommitEpoch = storageSaveCommitEpoch;
@@ -5248,7 +5252,7 @@ function ensurePluginSettingsController(
                   throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
                 }
                 const transformed =
-                  typeof registry._transform === "function"
+                  isFn(registry._transform)
                     ? await registry._transform("fetch", fresh)
                     : fresh;
                 if (transformed && typeof transformed === "object") {
@@ -5519,7 +5523,7 @@ function ensurePluginSettingsController(
     const origSet = rawSettings.set!;
     rawSettings.set = (key: string, value: unknown) =>
       runSerializedWrite(key, value, (eff) => origSet.call(rawSettings, key, eff));
-    if (typeof rawSettings.remove === "function") {
+    if (isFn(rawSettings.remove)) {
       const origRemove = rawSettings.remove;
       rawSettings.remove = (key: string) =>
         runSerializedWrite(key, undefined, () => origRemove.call(rawSettings, key));
@@ -5685,8 +5689,8 @@ export function installPluginSettingsDurabilityObserver(
     const pluginId = rs.id ?? rs.plugin?.id;
     const registry = rs.registry ?? null;
     const observable =
-      Boolean(pluginId && registry && typeof registry.set === "function") ||
-      typeof rs.set === "function";
+      Boolean(pluginId && registry && isFn(registry.set)) ||
+      isFn(rs.set);
     if (!observable) return true;
     const controller = ensurePluginSettingsController(settingsModel);
     controller.watchUnmanagedPendingSave();
@@ -5703,7 +5707,7 @@ export function installPluginSettingsDurabilityObserver(
       };
     }
   ).stateChanged;
-  if (typeof stateChanged?.connect === "function") {
+  if (isFn(stateChanged?.connect)) {
     const slot = () => {
       if (tryInstall()) {
         try {
@@ -6136,7 +6140,7 @@ export async function activateBrowserLocalInSettings(
         );
       }
       const localProviderIds = localProviders.map((p) => p.id);
-      if (typeof settingsModel.updateProvider === "function") {
+      if (isFn(settingsModel.updateProvider)) {
         let persistedChosen = false;
         for (const id of localProviderIds) {
           if (observed.hasPendingWrites()) {
@@ -6233,7 +6237,7 @@ export async function activateBrowserLocalInSettings(
             `Aborted Neurodesk Local activation because provider "${providerId}" is no longer a Neurodesk Local provider.`,
           );
         }
-        if (typeof settingsModel.setActiveCompleterProvider === "function") {
+        if (isFn(settingsModel.setActiveCompleterProvider)) {
           await settingsModel.setActiveCompleterProvider(providerId);
           completerSwitched = true;
         } else {
@@ -6349,13 +6353,13 @@ export async function activateBrowserLocalInSettings(
         guardLiveChatManager(mgr, assertActivationChatAllowed);
         if (isManagerVerifiedLocal(mgr)) continue;
         pending = true;
-        if (mgr.activeProvider !== providerId && typeof mgr.setActiveProvider === "function") {
+        if (mgr.activeProvider !== providerId && isFn(mgr.setActiveProvider)) {
           try {
             await mgr.setActiveProvider(providerId);
           } catch {
             // Verified on re-collect pass below
           }
-        } else if (typeof mgr.initializeAgent === "function") {
+        } else if (isFn(mgr.initializeAgent)) {
           try {
             await mgr.initializeAgent();
           } catch {
@@ -6481,7 +6485,7 @@ export async function activateBrowserLocalInSettings(
       }
     }
 
-    if (postCompleterRemainsRemote && typeof settingsModel.setActiveCompleterProvider === "function") {
+    if (postCompleterRemainsRemote && isFn(settingsModel.setActiveCompleterProvider)) {
       throw new Error(
         "Jupyternaut inline completion provider changed back to a remote provider during Neurodesk Local activation.",
       );

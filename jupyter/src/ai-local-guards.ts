@@ -137,6 +137,7 @@ export interface GuardablePersona {
   agentManager?: GuardableAgentManager;
   _agent?: GuardableAgentManager;
   _streamingMessage?: Map<string, { id?: string }>;
+  _currentModelKey?: string;
   _settingsModel?: {
     config?: { defaultProvider?: string };
     getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
@@ -182,7 +183,7 @@ interface ManagerPrivacyBridge {
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
   eo: (eventKey: string) => boolean | undefined;
-  cs: () => { ce: number; cc: number; ss: number };
+  cs: () => { ce: number; cc: number; ss: number; pc: boolean };
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -675,7 +676,12 @@ export function installZeroEgressAgentManagerGuard(
     },
     te: () => eventOriginTrackingActive,
     eo: (eventKey: string) => eventOrigins.get(eventKey),
-    cs: () => ({ ce: clearHistoryEpoch, cc: clearCompleteEpoch, ss: externalStopSeq }),
+    cs: () => ({
+      ce: clearHistoryEpoch,
+      cc: clearCompleteEpoch,
+      ss: externalStopSeq,
+      pc: Boolean(pendingClearPromise),
+    }),
   });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
@@ -1996,6 +2002,19 @@ export function installZeroEgressPersonaGuard(
     if (mgr) managerPrivacyBridges.get(mgr)?.t();
   };
 
+  type CancelSnap = ReturnType<ManagerPrivacyBridge["cs"]>;
+  const wasCleared = (a: CancelSnap, b: CancelSnap): boolean =>
+    a.pc || b.pc || b.ce !== a.ce || b.cc !== a.cc;
+  let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge }) | undefined;
+  const resetSyncKeyIfStopped = (): void => {
+    if (!pendingRebuild) return;
+    const live = pendingRebuild.b.cs();
+    if (!wasCleared(pendingRebuild, live) && live.ss !== pendingRebuild.ss) {
+      persona._currentModelKey = undefined;
+      pendingRebuild = undefined;
+    }
+  };
+
   const origRespond = persona._respond;
   if (isFn(origRespond)) {
     let lastSeenProviderPick: string | undefined;
@@ -2238,6 +2257,7 @@ export function installZeroEgressPersonaGuard(
       };
 
       activeTurns.add(turn);
+      resetSyncKeyIfStopped();
       const turnProxy = createPersonaTurnProxy(this, turn);
       try {
         await origRespond.call(turnProxy, messageId, body, attachments, forwardedProviderArg);
@@ -2303,26 +2323,30 @@ export function installZeroEgressPersonaGuard(
       const mgr = getAgent();
       const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
       const cancelAtStart = bridge?.cs();
+      pendingRebuild = bridge && cancelAtStart ? { b: bridge, ...cancelAtStart } : undefined;
       const isLocal = isMgrLocal(mgr) || isAgentStrictlyLocal(mgr);
       // Scope trusted remote history commits strictly to THIS filtered rebuild and reject
-      // superseded rebuilds or post-clear / post-stop stale commits on BOTH trusted & ordinary
-      // paths (comparing only against the same manager bridge) so delayed attachment reads never
-      // resurrect cleared history or abort/overwrite a fresh turn (Codex R56 P0, R67 P1, R68 P2 #1
-      // & Opus R68 P2, P3-2).
+      // superseded rebuilds, swapped bridges, or post-clear / pending-clear / post-stop stale
+      // commits on BOTH trusted & ordinary paths. On Stop-only drops, clear `_currentModelKey`
+      // so the next `_syncHistory` resyncs prior chat context (Codex R69 P1/P2 & Opus R69 P2/P3).
       const wrapHistoryProxy = (self: GuardablePersona, trustedRemote: boolean): GuardablePersona =>
         wrapPersonaAgentMethod(self, "setHistory", (targetMgr) => (msgs) => {
           const b = managerPrivacyBridges.get(targetMgr);
-          const liveCancel = b && b === bridge ? b.cs() : undefined;
-          if (
-            myRebuildSeq !== rebuildHistorySeq ||
-            (cancelAtStart &&
-              liveCancel &&
-              (liveCancel.ce !== cancelAtStart.ce ||
-                liveCancel.cc !== cancelAtStart.cc ||
-                liveCancel.ss !== cancelAtStart.ss))
-          ) {
+          const superseded = myRebuildSeq !== rebuildHistorySeq;
+          const swappedBridge = Boolean(cancelAtStart && b !== bridge);
+          const live = b && b === bridge ? b.cs() : undefined;
+          const cleared = Boolean(
+            cancelAtStart?.pc || live?.pc || (cancelAtStart && live && wasCleared(cancelAtStart, live)),
+          );
+          const stopped = Boolean(cancelAtStart && live && live.ss !== cancelAtStart.ss);
+          if (superseded || swappedBridge || cleared || stopped) {
+            if (!superseded && !swappedBridge && !cleared && stopped) {
+              persona._currentModelKey = undefined;
+              pendingRebuild = undefined;
+            }
             return;
           }
+          if (!superseded) pendingRebuild = undefined;
           if (trustedRemote && b) {
             b.ct(msgs);
             return;
@@ -2330,19 +2354,26 @@ export function installZeroEgressPersonaGuard(
           return targetMgr.setHistory?.(msgs);
         });
 
-      if (isLocal) {
-        markLocalTurn(getChatKey(), mgr);
-        return await origRebuildHistory.call(wrapHistoryProxy(this, false), source);
+      try {
+        if (isLocal) {
+          markLocalTurn(getChatKey(), mgr);
+          return await origRebuildHistory.call(wrapHistoryProxy(this, false), source);
+        }
+        const chatKey = getChatKey();
+        // Single zero-copy O(1) snapshot for the entire history filter pass (never per-message storage reads).
+        const remoteOnly = source.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
+        const proxied = wrapHistoryProxy(this, true);
+        // Synchronous-only trust window covers closure-based sync mocks without ever spanning an `await`.
+        const rebuildP = bridge
+          ? bridge.rt(() => origRebuildHistory.call(proxied, remoteOnly))
+          : origRebuildHistory.call(proxied, remoteOnly);
+        return await rebuildP;
+      } finally {
+        if (myRebuildSeq === rebuildHistorySeq) {
+          resetSyncKeyIfStopped();
+          pendingRebuild = undefined;
+        }
       }
-      const chatKey = getChatKey();
-      // Single zero-copy O(1) snapshot for the entire history filter pass (never per-message storage reads).
-      const remoteOnly = source.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
-      const proxied = wrapHistoryProxy(this, true);
-      // Synchronous-only trust window covers closure-based sync mocks without ever spanning an `await`.
-      const rebuildP = bridge
-        ? bridge.rt(() => origRebuildHistory.call(proxied, remoteOnly))
-        : origRebuildHistory.call(proxied, remoteOnly);
-      return await rebuildP;
     };
   }
 
