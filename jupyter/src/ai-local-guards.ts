@@ -688,6 +688,7 @@ export function installZeroEgressAgentManagerGuard(
       if (turnDepth > 0 && activeTurnStartedLocal && provider !== prevProvider) {
         abortLocalTurnForProviderChange();
       }
+      markExplicitManagerProviderOverride(this, provider);
       return origSetActiveProvider.call(this, provider);
     };
   }
@@ -1499,18 +1500,8 @@ export function installZeroEgressFactoryGuard(
         ? firstArg.activeProvider
         : undefined;
     const manager = origCreateAgent.apply(this, args);
-    if (manager && typeof manager === "object") {
-      if (explicitActiveProvider) {
-        markExplicitManagerProviderOverride(manager, explicitActiveProvider);
-      }
-      const m = manager as { setActiveProvider?: (id: string) => unknown };
-      if (typeof m.setActiveProvider === "function") {
-        const origSetActive = m.setActiveProvider.bind(manager);
-        m.setActiveProvider = (id: string) => {
-          markExplicitManagerProviderOverride(manager, id);
-          return origSetActive(id);
-        };
-      }
+    if (manager && typeof manager === "object" && explicitActiveProvider) {
+      markExplicitManagerProviderOverride(manager, explicitActiveProvider);
     }
     if (!installZeroEgressAgentManagerGuard(manager, deps)) {
       unguardedManagerSeen = true;

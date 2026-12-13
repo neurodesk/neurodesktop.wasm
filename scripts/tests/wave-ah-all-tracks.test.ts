@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11202,5 +11203,624 @@ test("Wave AH Round 27 regressions: serialized replacement-fetch epoch recheck, 
     await h8.registry.reload(pluginId);
     assert.equal(explicitM._activeProvider, "remote-1");
     assert.ok(reg8.createChatModel!("openai", {}));
+  });
+});
+
+test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.22.0): hidden pre-install Local commits, startup durable verification (both directions), independent chat/completer probe release, combined pluginChanged install+load(id,true), pre-existing manager explicit overrides, and empty-object merge", async (t) => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+  const jupNodeModules = path.join(repoRoot, "jupyter/node_modules");
+  const json5MjsUrl = pathToFileURL(path.join(jupNodeModules, "json5/dist/index.mjs")).href;
+  const vdomUrl = pathToFileURL(
+    path.join(jupNodeModules, "@jupyterlab/ui-components/lib/components/vdom.js"),
+  ).href;
+  const jupPackagesPrefix = pathToFileURL(jupNodeModules).href;
+
+  const savedGlobals = {
+    hasElement: "Element" in globalThis,
+    Element: (globalThis as Record<string, unknown>).Element,
+    hasDragEvent: "DragEvent" in globalThis,
+    DragEvent: (globalThis as Record<string, unknown>).DragEvent,
+    hasDocument: "document" in globalThis,
+    document: (globalThis as Record<string, unknown>).document,
+  };
+  if (!savedGlobals.hasElement) {
+    (globalThis as Record<string, unknown>).Element = class {};
+  }
+  if (!savedGlobals.hasDragEvent) {
+    (globalThis as Record<string, unknown>).DragEvent = class {};
+  }
+  if (!savedGlobals.hasDocument) {
+    (globalThis as Record<string, unknown>).document = {
+      createElement: () => ({
+        style: {},
+        setAttribute() {},
+        appendChild() {},
+        classList: { add() {}, remove() {} },
+      }),
+      head: { appendChild() {} },
+    };
+  }
+
+  let hooksHandle: { deregister?: () => void } | undefined;
+  let SettingRegistryCtor: new (opts: { connector: unknown }) => {
+    set: (id: string, key: string, value: unknown) => Promise<void>;
+    upload: (id: string, raw: string) => Promise<void>;
+    load: (id: string, forceTransform?: boolean) => Promise<unknown>;
+    reload: (id: string) => Promise<unknown>;
+    pluginChanged: { connect: (fn: (sender: unknown, id: string) => void) => void };
+  };
+  let json5Parse: (src: string) => unknown;
+  let AISettingsModelCtor: new (opts: { settingRegistry: unknown }) => LocalModelSettingsModelLike & {
+    _settings: unknown;
+  };
+  let AgentManagerFactoryCtor: new (opts: Record<string, unknown>) => {
+    _agentManagers: Array<{
+      _activeProvider: string;
+      readonly activeProvider: string;
+      setActiveProvider: (id: string) => void;
+      initializeAgent: () => Promise<void>;
+    }>;
+    createAgent: (opts: Record<string, unknown>) => {
+      _activeProvider: string;
+      readonly activeProvider: string;
+      setActiveProvider: (id: string) => void;
+      initializeAgent: () => Promise<void>;
+    };
+  };
+  const schema = JSON.parse(
+    fs.readFileSync(
+      path.join(jupNodeModules, "@jupyter-ai/jupyternaut-lite/schema/settings-model.json"),
+      "utf8",
+    ),
+  );
+
+  try {
+    hooksHandle = module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const fromJupPkg = Boolean(context.parentURL?.startsWith(jupPackagesPrefix));
+        if (fromJupPkg && specifier === "json5") {
+          return {
+            url:
+              "data:text/javascript," +
+              encodeURIComponent(
+                `import j from ${JSON.stringify(json5MjsUrl)}; export default j; export const parse = j.parse; export const stringify = j.stringify;`,
+              ),
+            shortCircuit: true,
+          };
+        }
+        if (fromJupPkg && specifier === "@jupyterlab/ui-components") {
+          return {
+            url:
+              "data:text/javascript," +
+              encodeURIComponent(
+                `export * from ${JSON.stringify(vdomUrl)}; export class LabIcon { constructor(o){ Object.assign(this, o); } }`,
+              ),
+            shortCircuit: true,
+          };
+        }
+        if (fromJupPkg && (specifier.endsWith(".css") || specifier.endsWith(".svg"))) {
+          return { url: "data:text/javascript,export default '';", shortCircuit: true };
+        }
+        if (fromJupPkg && specifier.startsWith(".") && context.parentURL?.startsWith("file://")) {
+          const parentDir = path.dirname(new URL(context.parentURL).pathname);
+          const base = path.resolve(parentDir, specifier);
+          if (!fs.existsSync(base) || fs.statSync(base).isDirectory()) {
+            for (const ext of [".js", ".mjs", "/index.js"]) {
+              if (fs.existsSync(base + ext)) {
+                return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+              }
+            }
+          }
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        if (url.startsWith(jupPackagesPrefix) && url.endsWith("plugin-schema.json")) {
+          const src = fs.readFileSync(new URL(url), "utf8");
+          return { format: "module", source: `export default ${src};`, shortCircuit: true };
+        }
+        return nextLoad(url, context);
+      },
+    }) as { deregister?: () => void };
+
+    const regMod = await import(
+      pathToFileURL(path.join(jupNodeModules, "@jupyterlab/settingregistry/lib/settingregistry.js")).href
+    );
+    const json5Mod = await import(json5MjsUrl);
+    const jupAiLib = path.join(jupNodeModules, "@jupyter-ai/jupyternaut-lite/lib");
+    const smMod = await import(pathToFileURL(path.join(jupAiLib, "models/settings-model.js")).href);
+    const agentMod = await import(pathToFileURL(path.join(jupAiLib, "agent.js")).href);
+    SettingRegistryCtor = regMod.SettingRegistry;
+    json5Parse = json5Mod.default.parse;
+    AISettingsModelCtor = smMod.AISettingsModel;
+    AgentManagerFactoryCtor = agentMod.AgentManagerFactory;
+  } finally {
+    hooksHandle?.deregister?.();
+    if (!savedGlobals.hasElement) delete (globalThis as Record<string, unknown>).Element;
+    if (!savedGlobals.hasDragEvent) delete (globalThis as Record<string, unknown>).DragEvent;
+    if (!savedGlobals.hasDocument) delete (globalThis as Record<string, unknown>).document;
+  }
+
+  const PLUGIN_ID = "@jupyter-ai/jupyternaut-lite:settings-model";
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+
+  const createDeferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  const makeRealEnv = async (
+    initialRawObj: Record<string, unknown>,
+    hooks: {
+      onFetch?: (n: number, durableRaw: string) => Promise<string>;
+      onSave?: (n: number, raw: string, commit: () => void) => Promise<void>;
+    } = {},
+  ) => {
+    let durableRaw = JSON.stringify(initialRawObj, null, 2);
+    let saveSeq = 0;
+    let fetchSeq = 0;
+    const connector = {
+      async fetch(id: string) {
+        if (id !== PLUGIN_ID) return undefined;
+        fetchSeq += 1;
+        const raw = hooks.onFetch ? await hooks.onFetch(fetchSeq, durableRaw) : durableRaw;
+        return { id: PLUGIN_ID, raw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+      },
+      async list() {
+        return {
+          ids: [PLUGIN_ID],
+          values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+        };
+      },
+      async save(id: string, raw: string) {
+        if (id !== PLUGIN_ID) return;
+        saveSeq += 1;
+        if (hooks.onSave) {
+          await hooks.onSave(saveSeq, raw, () => {
+            durableRaw = raw;
+          });
+        } else {
+          durableRaw = raw;
+        }
+      },
+      async remove() {},
+    };
+    const registry = new SettingRegistryCtor({ connector });
+    const settingsModel = new AISettingsModelCtor({ settingRegistry: registry });
+    for (let i = 0; i < 200 && !settingsModel._settings; i++) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    assert.ok(settingsModel._settings, "real AISettingsModel._settings loaded");
+    let remoteChatCalls = 0;
+    let remoteCompCalls = 0;
+    const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+      ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+      [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+    ]);
+    const providerRegistry: GuardableProviderRegistryLike & {
+      providers: Map<string, { id: string; name: string; models: string[] }>;
+      getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+    } = {
+      providers: providersMap,
+      getProviderInfo: (id: string) => providersMap.get(id),
+      createChatModel: (id: string) => {
+        if (id === BROWSER_LOCAL_PROVIDER_ID) {
+          const localModel = {
+            provider: BROWSER_LOCAL_PROVIDER_ID,
+            modelId: qwenId,
+            doGenerate: async () => ({ text: "local" }),
+            doStream: async () => ({}),
+          };
+          markBrowserLocalLanguageModel(localModel);
+          return localModel;
+        }
+        return {
+          provider: id,
+          modelId: "gpt-4",
+          doGenerate: async () => {
+            remoteChatCalls += 1;
+            return { text: "remote-chat" };
+          },
+          doStream: async () => {
+            remoteChatCalls += 1;
+            return { stream: [] };
+          },
+        };
+      },
+      createCompletionModel: (id: string) => {
+        if (id === BROWSER_LOCAL_PROVIDER_ID) {
+          const localComp = {
+            provider: BROWSER_LOCAL_PROVIDER_ID,
+            modelId: qwenId,
+            doGenerate: async () => ({ text: "local-comp" }),
+          };
+          markBrowserLocalLanguageModel(localComp);
+          return localComp;
+        }
+        return {
+          provider: id,
+          modelId: "gpt-4",
+          doGenerate: async () => {
+            remoteCompCalls += 1;
+            return { text: "remote-comp" };
+          },
+        };
+      },
+    };
+    const toolRegistry = { tools: {}, namedTools: {}, getTools: () => ({}) };
+    const agentFactory = new AgentManagerFactoryCtor({
+      settingsModel,
+      providerRegistry,
+      toolRegistry,
+    });
+    const createAgent = (extra: Record<string, unknown> = {}) =>
+      agentFactory.createAgent({ settingsModel, providerRegistry, toolRegistry, ...extra });
+    return {
+      registry,
+      settingsModel,
+      providerRegistry,
+      agentFactory,
+      createAgent,
+      getDurable: () => json5Parse(durableRaw) as Record<string, unknown>,
+      getRemoteChatCalls: () => remoteChatCalls,
+      getRemoteCompCalls: () => remoteCompCalls,
+    };
+  };
+
+  await t.test("Codex P0 #1: hidden Local commit in pre-install upload chain stays locked even when knownLocalProviderIds is empty", async () => {
+    const pause2 = createDeferred();
+    const release2 = createDeferred();
+    const remoteOnly = {
+      providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+      defaultProvider: "R",
+      useSameProviderForChatAndCompleter: true,
+      toolsEnabled: true,
+    };
+    const withLocal = {
+      providers: [
+        { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+        { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      defaultProvider: "L",
+      useSameProviderForChatAndCompleter: true,
+      toolsEnabled: true,
+    };
+    const env = await makeRealEnv(remoteOnly, {
+      onSave: async (n, _raw, commit) => {
+        if (n === 1) {
+          commit();
+          return;
+        }
+        if (n === 2) {
+          pause2.resolve();
+          await release2.promise;
+          throw new Error("upload 2 rejected");
+        }
+        commit();
+      },
+    });
+    const u1 = env.registry.upload(PLUGIN_ID, JSON.stringify(withLocal));
+    const u2 = env.registry.upload(PLUGIN_ID, JSON.stringify({ ...remoteOnly, toolsEnabled: false }));
+    await pause2.promise;
+    assert.equal(env.getDurable().defaultProvider, "L");
+    installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+    release2.resolve();
+    await u1;
+    await assert.rejects(() => u2, /upload 2 rejected/);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.throws(() => env.providerRegistry.createChatModel!("openai", {}), /Blocked/i);
+    assert.equal(env.providerRegistry.createCompletionModel!("openai", {}), null);
+    assert.equal(env.getRemoteChatCalls(), 0);
+    assert.equal(env.getRemoteCompCalls(), 0);
+  });
+
+  await t.test("Codex P0 #2: startup durable verification catches stale force-transformed settings in BOTH directions and clears inherited managers on reload", async () => {
+    // Direction A: durable Local, pre-install set("R") + load(id,true) + manager + rejected save -> install guard
+    const pauseA = createDeferred();
+    const releaseA = createDeferred();
+    const envA = await makeRealEnv(
+      {
+        providers: [
+          { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+        ],
+        defaultProvider: "L",
+        useSameProviderForChatAndCompleter: true,
+      },
+      {
+        onSave: async () => {
+          pauseA.resolve();
+          await releaseA.promise;
+          throw new Error("save rejected");
+        },
+      },
+    );
+    const setA = envA.registry.set(PLUGIN_ID, "defaultProvider", "R");
+    await pauseA.promise;
+    await envA.registry.load(PLUGIN_ID, true);
+    const preMgr = envA.createAgent({});
+    assert.equal(preMgr._activeProvider, "R");
+    releaseA.resolve();
+    await assert.rejects(() => setA, /save rejected/);
+    await new Promise((r) => setTimeout(r, 5));
+
+    const runtimeA: LocalAiActivationRuntime = {
+      getLiveManagers: () => envA.agentFactory._agentManagers,
+    };
+    installZeroEgressProviderRegistryGuard(envA.providerRegistry, envA.settingsModel, () => false, runtimeA);
+    installZeroEgressFactoryGuard(envA.agentFactory as never, {
+      getLocalTool: () => undefined,
+    });
+    const chatA = envA.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const compA = envA.providerRegistry.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await assert.rejects(() => chatA.doGenerate(), /Blocked remote chat dispatch/i);
+    await assert.rejects(() => compA.doGenerate(), /Blocked remote completion dispatch/i);
+    assert.equal(envA.getRemoteChatCalls(), 0);
+    assert.equal(envA.getRemoteCompCalls(), 0);
+    await envA.registry.reload(PLUGIN_ID);
+    assert.equal(preMgr._activeProvider, "");
+    assert.equal(preMgr.activeProvider, "L");
+    await preMgr.initializeAgent();
+    assert.equal(isBrowserLocalActiveInSettings(envA.settingsModel, runtimeA), true);
+
+    // Direction B (inverse): durable Remote, pre-install set("L") + load(id,true) + rejected save -> NEVER reports Local active
+    const pauseB = createDeferred();
+    const releaseB = createDeferred();
+    const envB = await makeRealEnv(
+      {
+        providers: [
+          { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+        ],
+        defaultProvider: "R",
+        useSameProviderForChatAndCompleter: true,
+      },
+      {
+        onSave: async () => {
+          pauseB.resolve();
+          await releaseB.promise;
+          throw new Error("save rejected");
+        },
+      },
+    );
+    const setB = envB.registry.set(PLUGIN_ID, "defaultProvider", "L");
+    await pauseB.promise;
+    await envB.registry.load(PLUGIN_ID, true);
+    releaseB.resolve();
+    await assert.rejects(() => setB, /save rejected/);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(isBrowserLocalActiveInSettings(envB.settingsModel), false);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(isBrowserLocalActiveInSettings(envB.settingsModel), false);
+
+    // Direction C: durable Remote, pre-install failed set("L") WITHOUT load(id,true) leaves raw mismatch -> stays locked!
+    const pauseC = createDeferred();
+    const releaseC = createDeferred();
+    const envC = await makeRealEnv(
+      {
+        providers: [
+          { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+        ],
+        defaultProvider: "R",
+        useSameProviderForChatAndCompleter: true,
+      },
+      {
+        onSave: async () => {
+          pauseC.resolve();
+          await releaseC.promise;
+          throw new Error("local switch rejected");
+        },
+      },
+    );
+    const setC = envC.registry.set(PLUGIN_ID, "defaultProvider", "L");
+    await pauseC.promise;
+    releaseC.resolve();
+    await assert.rejects(() => setC, /local switch rejected/);
+    await new Promise((r) => setTimeout(r, 5));
+    installZeroEgressProviderRegistryGuard(envC.providerRegistry, envC.settingsModel, () => false);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.throws(() => envC.providerRegistry.createChatModel!("openai", {}), /Blocked/i);
+    assert.equal(envC.providerRegistry.createCompletionModel!("openai", {}), null);
+  });
+
+  await t.test("Codex P2 #3, #4, #5 + Opus P3 #1: independent chat/completer probe release, combined pluginChanged install+load(id,true), pre-existing manager explicit overrides, and empty-object merge", async () => {
+    // P2 #3a: Remote chat + decoupled Local completer (and disabled completer "") -> Remote chat unlocked after rejected toolsEnabled
+    for (const completerId of ["L", ""]) {
+      const pause = createDeferred();
+      const release = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: false,
+          activeCompleterProvider: completerId,
+          toolsEnabled: true,
+        },
+        {
+          onSave: async () => {
+            pause.resolve();
+            await release.promise;
+            throw new Error("tools rejected");
+          },
+        },
+      );
+      const saveP = env.registry.set(PLUGIN_ID, "toolsEnabled", false);
+      await pause.promise;
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      release.resolve();
+      await assert.rejects(() => saveP, /tools rejected/);
+      await new Promise((r) => setTimeout(r, 15));
+      const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      await chat.doGenerate();
+      assert.equal(env.getRemoteChatCalls(), 1);
+      const comp = env.providerRegistry.createCompletionModel!("openai", {});
+      if (completerId === "") {
+        assert.equal(comp, null);
+      } else {
+        assert.ok(comp && (comp as { provider?: string }).provider === BROWSER_LOCAL_PROVIDER_ID);
+      }
+    }
+
+    // P2 #3b: Local chat + decoupled Remote completer -> Remote completer unlocked after rejected toolsEnabled
+    {
+      const pause = createDeferred();
+      const release = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: false,
+          activeCompleterProvider: "R",
+          toolsEnabled: true,
+        },
+        {
+          onSave: async () => {
+            pause.resolve();
+            await release.promise;
+            throw new Error("tools rejected");
+          },
+        },
+      );
+      const saveP = env.registry.set(PLUGIN_ID, "toolsEnabled", false);
+      await pause.promise;
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      release.resolve();
+      await assert.rejects(() => saveP, /tools rejected/);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.throws(() => env.providerRegistry.createChatModel!("openai", {}), /Blocked/i);
+      const comp = env.providerRegistry.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      await comp.doGenerate();
+      assert.equal(env.getRemoteCompCalls(), 1);
+    }
+
+    // P2 #4: Combined guard installation + load(id, true) inside first pluginChanged of successful toolsEnabled save (both orders)
+    for (const order of ["install-then-load", "load-then-install"] as const) {
+      const env = await makeRealEnv({
+        providers: [
+          { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+          { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        ],
+        defaultProvider: "R",
+        useSameProviderForChatAndCompleter: true,
+        toolsEnabled: true,
+      });
+      let loadPromise: Promise<unknown> | undefined;
+      let ran = false;
+      env.registry.pluginChanged.connect((_s, id) => {
+        if (id !== PLUGIN_ID || ran) return;
+        ran = true;
+        if (order === "install-then-load") {
+          installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+          loadPromise = env.registry.load(PLUGIN_ID, true);
+        } else {
+          loadPromise = env.registry.load(PLUGIN_ID, true);
+          installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+        }
+      });
+      await env.registry.set(PLUGIN_ID, "toolsEnabled", false);
+      await loadPromise;
+      if (order === "load-then-install") await new Promise((r) => setTimeout(r, 15));
+      const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      const comp = env.providerRegistry.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      await chat.doGenerate();
+      await comp.doGenerate();
+      assert.equal(env.getRemoteChatCalls(), 1);
+      assert.equal(env.getRemoteCompCalls(), 1);
+    }
+
+    // P2 #5: Explicit setActiveProvider("L") -> setActiveProvider("R") on pre-existing manager preserved across reload
+    {
+      const pause = createDeferred();
+      const release = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onSave: async () => {
+            pause.resolve();
+            await release.promise;
+            throw new Error("save rejected");
+          },
+        },
+      );
+      const setP = env.registry.set(PLUGIN_ID, "defaultProvider", "R");
+      await pause.promise;
+      await env.registry.load(PLUGIN_ID, true);
+      const preMgr = env.createAgent({});
+      assert.equal(preMgr._activeProvider, "R");
+      const runtime: LocalAiActivationRuntime = {
+        getLiveManagers: () => env.agentFactory._agentManagers,
+      };
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false, runtime);
+      installZeroEgressFactoryGuard(env.agentFactory as never, {
+        getLocalTool: () => undefined,
+      });
+      preMgr.setActiveProvider("L");
+      preMgr.setActiveProvider("R");
+      release.resolve();
+      await assert.rejects(() => setP, /save rejected/);
+      await env.registry.reload(PLUGIN_ID);
+      assert.equal(preMgr._activeProvider, "R");
+      assert.equal(preMgr.activeProvider, "R");
+      const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      await chat.doGenerate();
+      assert.equal(env.getRemoteChatCalls(), 1);
+    }
+
+    // Opus P3 #1: adding brand-new empty plain object `{}` merges rather than wiping concurrent sibling keys
+    {
+      const pauseUp = createDeferred();
+      const releaseUp = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onSave: async (n, _raw, commit) => {
+            if (n === 1) {
+              pauseUp.resolve();
+              await releaseUp.promise;
+            }
+            commit();
+          },
+        },
+      );
+      installPluginSettingsDurabilityObserver(env.settingsModel);
+      await env.registry.reload(PLUGIN_ID);
+      const upP = env.registry.upload(
+        PLUGIN_ID,
+        JSON.stringify({
+          providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4", headers: { A: "rotated" } }],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        }),
+      );
+      await pauseUp.promise;
+      const setP = env.registry.set(PLUGIN_ID, "providers", [
+        { id: "R", name: "Remote", provider: "openai", model: "gpt-4", headers: {} },
+      ]);
+      releaseUp.resolve();
+      await Promise.all([upP, setP]);
+      const dur = env.getDurable() as { providers: Array<{ id: string; headers?: Record<string, string> }> };
+      assert.deepEqual(dur.providers[0].headers, { A: "rotated" });
+    }
   });
 });
