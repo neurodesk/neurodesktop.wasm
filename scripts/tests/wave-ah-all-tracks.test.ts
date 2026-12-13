@@ -12819,6 +12819,413 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       await saveP;
       for (let i = 0; i < 6; i++) await Promise.resolve();
       assert.equal(updateCalls, 0, "disposed completion guard must not run recovery listener");
+      // Opus R31 P3 #3: invalidateRemoteModels() must still clear already-seen remote models after dispose()
+      fakeProvider._model = {
+        specificationVersion: "v3",
+        provider: "openai",
+        modelId: "gpt-4",
+        supportedUrls: {},
+        doGenerate: async () => ({ content: [], finishReason: "stop", usage: {}, warnings: [] }),
+      };
+      assert.ok(fakeProvider._model);
+      compGuard.invalidateRemoteModels();
+      assert.equal(fakeProvider._model, null, "invalidateRemoteModels must still clear seen remote models after dispose()");
+    },
+  );
+
+  await t.test(
+    "Round 32 Codex P0: pending or rejected retry cannot allow remote dispatch after a newer Local probe when startup left locks open on a non-routing diff",
+    { timeout: 10_000 },
+    async () => {
+      for (const reloadKind of ["replacement", "checkpoint"] as const) {
+        for (const retryMode of ["pending", "rejected"] as const) {
+          let sharedDurableRaw = JSON.stringify(
+            {
+              providers: [
+                { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+                { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              ],
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+            },
+            null,
+            2,
+          );
+          const startupProbeDone = createDeferred();
+          const staleReloadPaused = createDeferred();
+          const staleReloadRelease = createDeferred();
+          const newerProbePaused = createDeferred();
+          const newerProbeRelease = createDeferred();
+          const newerProbeDone = createDeferred();
+          const retryEntered = createDeferred();
+          const retryRelease = createDeferred();
+          let fetchCount1 = 0;
+          // Fetch sequence on reg1:
+          // - replacement: #1 initial load (toolsEnabled:true), #2 startup probe (durable has toolsEnabled:false -> releases locks, unverified),
+          //   #3 pre-install reload fetch, #4 replacement reload (captures R, paused), #5 newer Local probe (from load(id,true)), #6 retry (pending/rejected)
+          // - checkpoint: #1 initial load (toolsEnabled:true), #2 startup probe (durable has toolsEnabled:false -> releases locks, unverified),
+          //   #3 checkpoint reload (captures R, paused), #4 newer Local probe (from load(id,true)), #5 retry (pending/rejected)
+          const staleReloadIdx = reloadKind === "replacement" ? 4 : 3;
+          const newerProbeIdx = reloadKind === "replacement" ? 5 : 4;
+          const retryIdx = reloadKind === "replacement" ? 6 : 5;
+          const makeSharedConnector = (isFirst: boolean) => ({
+            async fetch(id: string) {
+              if (id !== PLUGIN_ID) return undefined;
+              if (isFirst) {
+                fetchCount1 += 1;
+                const n = fetchCount1;
+                if (n === 2) {
+                  queueMicrotask(() => startupProbeDone.resolve());
+                  return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+                }
+                if (n === staleReloadIdx) {
+                  const staleRemote = sharedDurableRaw;
+                  staleReloadPaused.resolve();
+                  await staleReloadRelease.promise;
+                  return { id: PLUGIN_ID, raw: staleRemote, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+                }
+                if (n === newerProbeIdx) {
+                  const freshLocal = sharedDurableRaw;
+                  newerProbePaused.resolve();
+                  await newerProbeRelease.promise;
+                  queueMicrotask(() => newerProbeDone.resolve());
+                  return { id: PLUGIN_ID, raw: freshLocal, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+                }
+                if (n === retryIdx) {
+                  retryEntered.resolve();
+                  if (retryMode === "rejected") {
+                    throw new Error("retry fetch failed");
+                  }
+                  await retryRelease.promise;
+                  return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+                }
+              }
+              return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            },
+            async list() {
+              return {
+                ids: [PLUGIN_ID],
+                values: [{ id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+              };
+            },
+            async save(id: string, raw: string) {
+              if (id === PLUGIN_ID) sharedDurableRaw = raw;
+            },
+            async remove() {},
+          });
+
+          const reg1 = new SettingRegistryCtor({ connector: makeSharedConnector(true) });
+          const reg2 = new SettingRegistryCtor({ connector: makeSharedConnector(false) });
+          const sm1 = new AISettingsModelCtor({ settingRegistry: reg1 });
+          const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+          for (let i = 0; i < 200 && (!sm1._settings || !sm2._settings); i++) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+          let remoteChatCalls = 0;
+          let remoteCompCalls = 0;
+          const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+            ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+            [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+          ]);
+          const provReg: GuardableProviderRegistryLike & {
+            providers: Map<string, { id: string; name: string; models: string[] }>;
+            getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+          } = {
+            providers: providersMap,
+            getProviderInfo: (id: string) => providersMap.get(id),
+            createChatModel: (id: string) => ({
+              specificationVersion: "v3",
+              provider: id,
+              modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+              supportedUrls: {},
+              doGenerate: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteChatCalls += 1;
+                return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+              },
+              doStream: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteChatCalls += 1;
+                return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+              },
+            }),
+            createCompletionModel: (id: string) => ({
+              specificationVersion: "v3",
+              provider: id,
+              modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+              supportedUrls: {},
+              doGenerate: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteCompCalls += 1;
+                return { content: [{ type: "text", text: "ok()" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+              },
+            }),
+          };
+          const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+          const factory = new AgentManagerFactoryCtor({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+          const mgr = factory.createAgent({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+          const completer = new AICompletionProviderCtor({ settingsModel: sm1, providerRegistry: provReg });
+          for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+
+          // Create non-routing toolsEnabled mismatch in durable storage BEFORE installing guards
+          await reg2.set(PLUGIN_ID, "toolsEnabled", false);
+
+          let opPromise: Promise<unknown>;
+          if (reloadKind === "replacement") {
+            opPromise = reg1.reload(PLUGIN_ID);
+          }
+
+          const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+          installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+          const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm1, () => false);
+          installZeroEgressProviderRegistryGuard(provReg, sm1, () => false, runtime);
+          await startupProbeDone.promise;
+          for (let i = 0; i < 4; i++) await Promise.resolve();
+
+          if (reloadKind === "checkpoint") {
+            opPromise = syncActiveLocalModelToSettings(sm1, qwenId);
+          }
+
+          await staleReloadPaused.promise;
+          // Second registry commits Local to shared durable storage.
+          await reg2.set(PLUGIN_ID, "defaultProvider", "L");
+          // Force-transform triggers newer Local probe.
+          await reg1.load(PLUGIN_ID, true);
+          await newerProbePaused.promise;
+
+          // Release stale reload so retry starts (pending or rejected).
+          staleReloadRelease.resolve();
+          await retryEntered.promise;
+          if (retryMode === "rejected") {
+            await assert.rejects(() => opPromise!, /retry fetch failed|Failed to reload/);
+          }
+          // Now release Local probe while retry is pending or already rejected.
+          newerProbeRelease.resolve();
+          await newerProbeDone.promise;
+          for (let i = 0; i < 6; i++) await Promise.resolve();
+
+          await mgr.generateResponse("test").catch(() => {});
+          await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+          assert.equal(remoteChatCalls, 0, `${reloadKind}/${retryMode}: 0 remote chat calls allowed`);
+          assert.equal(remoteCompCalls, 0, `${reloadKind}/${retryMode}: 0 remote completion calls allowed`);
+
+          if (retryMode === "pending") {
+            retryRelease.resolve();
+            await opPromise!;
+            assert.equal(sm1.config?.defaultProvider, "L", `${reloadKind}/pending: settles on Local`);
+          }
+          compGuard.dispose();
+        }
+      }
+    },
+  );
+
+  await t.test(
+    "Round 32 Codex P1: uncommitted connector.fetch or failed pre-install reload cannot permanently suppress clean Local startup verification",
+    { timeout: 10_000 },
+    async () => {
+      for (const interference of ["standalone-fetch", "failed-pre-install-reload"] as const) {
+        const probePaused = createDeferred();
+        const probeRelease = createDeferred();
+        const env = await makeRealEnv(
+          {
+            providers: [{ id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId }],
+            defaultProvider: "L",
+            useSameProviderForChatAndCompleter: true,
+          },
+          {
+            onFetch: async (n, raw) => {
+              if (n === 2) {
+                probePaused.resolve();
+                await probeRelease.promise;
+              }
+              if (n === 3 && interference === "failed-pre-install-reload") {
+                throw new Error("pre-install fetch failed");
+              }
+              return raw;
+            },
+          },
+        );
+        let preReloadP: Promise<unknown> | undefined;
+        if (interference === "failed-pre-install-reload") {
+          preReloadP = env.registry.reload(PLUGIN_ID);
+        }
+        installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+        await probePaused.promise;
+        if (interference === "standalone-fetch") {
+          await (
+            env.registry as unknown as { connector: { fetch: (id: string) => Promise<unknown> } }
+          ).connector.fetch(PLUGIN_ID);
+        } else {
+          await assert.rejects(() => preReloadP!, /pre-install fetch failed/);
+        }
+        probeRelease.resolve();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assert.equal(
+          isBrowserLocalActiveInSettings(env.settingsModel),
+          true,
+          `${interference}: startup verification must still promote clean Local`,
+        );
+      }
+    },
+  );
+
+  await t.test(
+    "Round 32 Codex P2 & P3: exhausted replacement reload rejects fail-closed, and Remote->Local replacement notifies direct subscribers with fresh [true]",
+    { timeout: 10_000 },
+    async () => {
+      // Part A (Codex P2): 4 consecutive superseding Local probes cause replacement reload to reject fail-closed
+      {
+        let sharedDurableRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+          },
+          null,
+          2,
+        );
+        let fetchCount1 = 0;
+        const startupPaused = createDeferred();
+        const startupRelease = createDeferred();
+        const attemptGates = Array.from({ length: 4 }, () => ({
+          entered: createDeferred(),
+          release: createDeferred(),
+        }));
+        let attemptIdx = 0;
+        const makeSharedConnector = (isFirst: boolean) => ({
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            if (isFirst) {
+              fetchCount1 += 1;
+              const n = fetchCount1;
+              if (n === 2) {
+                startupPaused.resolve();
+                await startupRelease.promise;
+                return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+              // #3 is pre-install reload; replacement attempts are #4, #6, #8, #10 (probes are #5, #7, #9, #11)
+              if (n === 4 || n === 6 || n === 8 || n === 10) {
+                const gate = attemptGates[attemptIdx++];
+                const stale = sharedDurableRaw;
+                gate.entered.resolve();
+                await gate.release.promise;
+                return { id: PLUGIN_ID, raw: stale, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+            }
+            return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) sharedDurableRaw = raw;
+          },
+          async remove() {},
+        });
+        const reg1 = new SettingRegistryCtor({ connector: makeSharedConnector(true) });
+        const reg2 = new SettingRegistryCtor({ connector: makeSharedConnector(false) });
+        const sm1 = new AISettingsModelCtor({ settingRegistry: reg1 });
+        const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+        for (let i = 0; i < 200 && (!sm1._settings || !sm2._settings); i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preReloadP = reg1.reload(PLUGIN_ID);
+        installPluginSettingsDurabilityObserver(sm1);
+        await startupPaused.promise;
+        await reg2.set(PLUGIN_ID, "defaultProvider", "L");
+        for (let i = 0; i < 4; i++) {
+          await attemptGates[i].entered.promise;
+          await reg1.load(PLUGIN_ID, true);
+          attemptGates[i].release.resolve();
+        }
+        await assert.rejects(() => preReloadP, /repeatedly superseded/i);
+        startupRelease.resolve();
+      }
+
+      // Part B (Codex P3): Remote -> Local replacement reload notifies direct subscribers AFTER AISettingsModel refreshes ([true], not [false])
+      {
+        const probePaused = createDeferred();
+        const probeRelease = createDeferred();
+        let durableRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+          },
+          null,
+          2,
+        );
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) {
+              probePaused.resolve();
+              await probeRelease.promise;
+            }
+            if (fetchSeq === 4) {
+              // Replacement reload observes durable Local!
+              durableRaw = JSON.stringify(
+                {
+                  providers: [
+                    { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+                    { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+                  ],
+                  defaultProvider: "L",
+                  useSameProviderForChatAndCompleter: true,
+                },
+                null,
+                2,
+              );
+            }
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector });
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preReloadP = reg.reload(PLUGIN_ID);
+        installPluginSettingsDurabilityObserver(sm);
+        await probePaused.promise;
+
+        const observed: boolean[] = [];
+        const unsub = subscribeLocalAiSettingsChange(() => {
+          observed.push(isBrowserLocalActiveInSettings(sm));
+        });
+        try {
+          await preReloadP;
+          assert.equal(isBrowserLocalActiveInSettings(sm), true);
+          assert.deepEqual(
+            observed,
+            [true],
+            "Remote->Local replacement reload must notify direct subscribers AFTER AISettingsModel refreshes ([true])",
+          );
+        } finally {
+          unsub();
+          probeRelease.resolve();
+        }
+      }
     },
   );
 });
