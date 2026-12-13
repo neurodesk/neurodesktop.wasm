@@ -148,6 +148,7 @@ export interface GuardablePersona {
     attachments?: unknown[],
     provider?: string,
   ) => Promise<void>;
+  _syncHistory?: (messageId: string) => Promise<void>;
   _rebuildHistory?: (messages?: readonly GuardableChatMessage[]) => Promise<void>;
   _handleMessageStart?: (event: { type?: string; data?: { messageId?: string } }) => Promise<void> | void;
   _handleToolCallStart?: (event: { type?: string; data?: { callId?: string } }) => Promise<void> | void;
@@ -187,7 +188,8 @@ interface ManagerPrivacyBridge {
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
   eo: (eventKey: string) => boolean | undefined;
-  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number };
+  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; hd: boolean };
+  oc: (fn: () => void) => void;
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -431,7 +433,9 @@ export function installZeroEgressAgentManagerGuard(
   let clearInternalStopDepth = 0;
   let externalStopSeq = 0;
   let generationActivitySeq = 0;
+  let hasDirectHistory = false;
   let pendingClearPromise: Promise<void> | undefined;
+  const clearListeners = new Set<() => void>();
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
   const activeControllers = new Set<AbortController>();
   const activeGenPromises = new Set<Promise<void>>();
@@ -688,7 +692,11 @@ export function installZeroEgressAgentManagerGuard(
       ss: externalStopSeq,
       pc: Boolean(pendingClearPromise),
       gs: generationActivitySeq,
+      hd: hasDirectHistory,
     }),
+    oc: (fn: () => void) => {
+      clearListeners.add(fn);
+    },
   });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
@@ -1346,6 +1354,7 @@ export function installZeroEgressAgentManagerGuard(
         blk: false,
       };
       generationActivitySeq += 1;
+      if (!ownedTurn) hasDirectHistory = true;
       activeGenerations.push(gen);
 
       turnDepth += 1;
@@ -1535,6 +1544,8 @@ export function installZeroEgressAgentManagerGuard(
   if (isFn(origClearHistory)) {
     manager.clearHistory = async function guardedClearHistory(this: GuardableAgentManager) {
       clearHistoryEpoch += 1;
+      hasDirectHistory = false;
+      for (const fn of clearListeners) fn();
       const prevClear = pendingClearPromise;
       let doneClear!: () => void;
       const myClear = new Promise<void>((r) => {
@@ -2042,6 +2053,54 @@ export function installZeroEgressPersonaGuard(
       | undefined;
     return cfg ? `${cfg.provider}:${cfg.model}` : undefined;
   };
+  const bridgeStates = new WeakMap<
+    ManagerPrivacyBridge,
+    { c: number; i: Set<string>; o: WeakSet<object>; s: boolean }
+  >();
+  const markClearedMsgs = (
+    st: { i: Set<string>; o: WeakSet<object> },
+    msgs: readonly GuardableChatMessage[],
+  ): void => {
+    for (const m of msgs) {
+      if (isNonEmptyStr(m.id)) st.i.add(m.id);
+      if (isObj(m)) st.o.add(m);
+    }
+  };
+  const getBridgeState = (b: ManagerPrivacyBridge) => {
+    let st = bridgeStates.get(b);
+    if (!st) {
+      st = { c: 0, i: new Set<string>(), o: new WeakSet<object>(), s: false };
+      bridgeStates.set(b, st);
+      b.oc(() => {
+        const liveCe = b.cs().ce;
+        if (liveCe > st!.c) {
+          st!.c = liveCe;
+          markClearedMsgs(st!, getModel()?.messages ?? []);
+        }
+      });
+    }
+    return st;
+  };
+  const syncBridgeClearState = (
+    b: ManagerPrivacyBridge | undefined,
+    upToMessageId?: string,
+  ) => {
+    if (!b) return undefined;
+    const st = getBridgeState(b);
+    const liveCe = b.cs().ce;
+    if (liveCe > st.c) {
+      st.c = liveCe;
+      const msgs = getModel()?.messages ?? [];
+      const idx = isStr(upToMessageId) ? msgs.findIndex((m) => m.id === upToMessageId) : -1;
+      markClearedMsgs(st, idx === -1 ? msgs : msgs.slice(0, idx));
+    }
+    return st;
+  };
+  const initMgr = getAgent();
+  if (initMgr) {
+    const initB = managerPrivacyBridges.get(initMgr);
+    if (initB) getBridgeState(initB);
+  }
   const isTurnDispatched = (t: LocalTurnGuardContext): boolean => t.ds || Boolean(t.chk?.());
   const cancelledPromptIds = new Set<string>();
   const pendingEntryTurns = new Set<{
@@ -2079,49 +2138,17 @@ export function installZeroEgressPersonaGuard(
     }
     return false;
   };
-  let pendingRebuild:
-    | (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean; inv?: boolean })
-    | undefined;
-  // Defer `_currentModelKey` recovery/invalidation until the next `_respond` entry (after its
-  // effective provider resolves) and retain invalidation across delayed `_settingsModel`
-  // reconciliation so neither distinct-ID nor same-ID swaps bypass invalidation (Codex R71–R74 P1).
-  const syncInvalidated = (
-    targetMgr: GuardableAgentManager | undefined,
-    targetBridge: ManagerPrivacyBridge | undefined,
-    snap: CancelSnap | undefined,
-    seq: number,
-  ): void => {
-    const mk = getModelKey(targetMgr);
-    if (mk) persona._currentModelKey = mk;
-    const settingsMatch =
-      !persona._settingsModel ||
-      !targetMgr?._settingsModel ||
-      persona._settingsModel === targetMgr._settingsModel;
-    if (mk && settingsMatch) {
-      pendingRebuild = undefined;
-    } else if (targetBridge && snap) {
-      pendingRebuild = { b: targetBridge, ...snap, seq, r: false, inv: true };
-    } else {
-      pendingRebuild = undefined;
-    }
-  };
+  let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean }) | undefined;
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
     const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
     if (targetBridge !== pendingRebuild.b) {
-      const prevSeq = pendingRebuild.seq;
-      const tbSnap = targetBridge?.cs();
-      if (tbSnap && hasBridgeActivity(tbSnap)) {
-        syncInvalidated(targetMgr, targetBridge, tbSnap, prevSeq);
-      } else {
-        pendingRebuild = undefined;
-        if (targetBridge) persona._currentModelKey = undefined;
-      }
+      pendingRebuild = undefined;
       return;
     }
     const live = pendingRebuild.b.cs();
-    if (pendingRebuild.inv || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
-      syncInvalidated(targetMgr, targetBridge, live, pendingRebuild.seq);
+    if (live.hd || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
+      pendingRebuild = undefined;
       return;
     }
     if (pendingRebuild.r || live.ss !== pendingRebuild.ss) {
@@ -2129,6 +2156,38 @@ export function installZeroEgressPersonaGuard(
       pendingRebuild = undefined;
     }
   };
+  const origSyncHistory = persona._syncHistory;
+  const hasSyncHistory = isFn(origSyncHistory);
+  if (hasSyncHistory) {
+    persona._syncHistory = async function guardedSyncHistory(
+      this: GuardablePersona,
+      messageId: string,
+    ) {
+      const mgr = getAgent();
+      const b = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      syncBridgeClearState(b, messageId);
+      if (b) {
+        const st = getBridgeState(b);
+        const live = b.cs();
+        // Protect live direct-generation history (not present in `model.messages`) at `_syncHistory`
+        // entry — AFTER `busyChanged(true)` and provider switches — while per-bridge `clearedIds`
+        // preserves post-clear Local context across model switches (Codex R75 P1 & P2).
+        if (live.hd) {
+          const mk = getModelKey(mgr);
+          if (mk) persona._currentModelKey = mk;
+          pendingRebuild = undefined;
+          st.s = true;
+          return;
+        }
+        if (!st.s && !hasBridgeActivity(live)) {
+          persona._currentModelKey = undefined;
+        }
+        st.s = true;
+      }
+      resetSyncKeyIfStopped(mgr);
+      return await origSyncHistory.call(this, messageId);
+    };
+  }
 
   const origRespond = persona._respond;
   if (isFn(origRespond)) {
@@ -2398,7 +2457,7 @@ export function installZeroEgressPersonaGuard(
       };
 
       activeTurns.add(turn);
-      resetSyncKeyIfStopped(mgr);
+      if (!hasSyncHistory) resetSyncKeyIfStopped(mgr);
       const turnProxy = createPersonaTurnProxy(this, turn);
       try {
         await origRespond.call(turnProxy, messageId, body, attachments, forwardedProviderArg);
@@ -2503,20 +2562,21 @@ export function installZeroEgressPersonaGuard(
           const cleared = Boolean(
             cancelAtStart?.pc || live?.pc || (cancelAtStart && live && wasCleared(cancelAtStart, live)),
           );
-          const genIntervened = Boolean(cancelAtStart && live && live.gs !== cancelAtStart.gs);
+          const genIntervened = Boolean(
+            cancelAtStart && live && (live.gs !== cancelAtStart.gs || live.hd),
+          );
           if (superseded || cleared || genIntervened) {
             if (pendingRebuild?.seq === myRebuildSeq) pendingRebuild = undefined;
             return;
           }
           if (swappedBridge) {
+            if (b) syncBridgeClearState(b);
             if (pendingRebuild?.seq === myRebuildSeq) {
               const bSnap = b?.cs();
-              if (b && bSnap) {
-                const active = hasBridgeActivity(bSnap);
-                pendingRebuild = { b, ...bSnap, seq: myRebuildSeq, r: !active, inv: active };
-              } else {
-                pendingRebuild = undefined;
-              }
+              pendingRebuild =
+                b && bSnap && !hasBridgeActivity(bSnap)
+                  ? { b, ...bSnap, seq: myRebuildSeq, r: true }
+                  : undefined;
             }
             return;
           }
@@ -2534,7 +2594,12 @@ export function installZeroEgressPersonaGuard(
           return targetMgr.setHistory?.(msgs);
         });
 
-      const liveSource = source.filter((m) => !isCancelledPromptId(m.id, bridge, cancelAtStart));
+      const clearedState = syncBridgeClearState(bridge);
+      const liveSource = source.filter(
+        (m) =>
+          !(clearedState && ((isStr(m.id) && clearedState.i.has(m.id)) || clearedState.o.has(m))) &&
+          !isCancelledPromptId(m.id, bridge, cancelAtStart),
+      );
       try {
         if (isLocal) {
           markLocalTurn(getChatKey(), mgr);
@@ -2550,9 +2615,10 @@ export function installZeroEgressPersonaGuard(
           : origRebuildHistory.call(proxied, remoteOnly);
         return await rebuildP;
       } finally {
-        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r && !pendingRebuild.inv) {
+        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r) {
           const live = pendingRebuild.b.cs();
           if (
+            !live.hd &&
             !wasCleared(pendingRebuild, live) &&
             live.gs === pendingRebuild.gs &&
             live.ss !== pendingRebuild.ss

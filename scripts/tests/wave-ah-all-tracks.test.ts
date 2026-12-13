@@ -27627,6 +27627,598 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }
         }
       }
+
+      // R76-A (Codex R75 P1 #1, P1 #2, P1 #3, P2 & Opus R75 P3-1):
+      // (a) Reconciling `persona._settingsModel` synchronously inside `busyChanged(true)` on `n3`
+      //     (both distinct-ID & same-ID, clear & direct) MUST NOT resurrect cleared history or
+      //     overwrite direct history!
+      // (b) Starting `n1` while `mgr1`'s `clearHistory()` is pending (`cancelAtStart.pc`), then
+      //     swapping to `mgr2` during attachment read + clear/direct + `n2` + reconcile + `n3`
+      //     MUST preserve `mgr2`'s clear/direct state on both distinct-ID & same-ID swaps!
+      // (c) Swapping managers during `n1`'s CURRENT-MESSAGE attachment processing (after `_syncHistory`
+      //     already completed) + clear/direct + `n2` + reconcile + `n3` MUST preserve `mgr2`'s
+      //     clear/direct state (while an untouched fresh `mgr2` recovers prior context)!
+      // (d) Same-ID swap + `mgr2.clearHistory()`, then `n2` (Local) -> `n3` (Remote) -> `n4` (Local)
+      //     (both with and without settings reconciliation before `n4`) MUST preserve post-clear
+      //     Local context `n2` on `n4` while excluding pre-clear `h1` and its attachment!
+      // (e) Distinguishing empty-model test (Opus R75 P3-1): same-ID swap from `model: "m1"` to
+      //     `model: ""` -> clear/direct -> `n2` -> reconcile `persona._settingsModel = fx2.sm` -> `n3`!
+      {
+        const makeSwapEnv = async (raw1: string, raw2: string, attachBody = "R76_CLEARED_ATTACH") => {
+          const fx1 = await createRealFixture({ initialRaw: raw1 });
+          const fx2 = await createRealFixture({ initialRaw: raw2 });
+          const mgr1 = fx1.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const mgr2 = fx2.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits1: string[] = [];
+          const hits2: string[] = [];
+          for (const [fx, bucket] of [
+            [fx1, hits1],
+            [fx2, hits2],
+          ] as const) {
+            const orig = fx.provReg.createChatModel!.bind(fx.provReg);
+            fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const mdl = orig(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  bucket.push(JSON.stringify(opts?.prompt ?? []));
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+          }
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          let calls = 0;
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  calls += 1;
+                  if (calls === 1) {
+                    attEntered.resolve();
+                    await attRelease.promise;
+                  }
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: attachBody,
+                  };
+                },
+              },
+            },
+          };
+          return { fx1, fx2, mgr1, mgr2, hits1, hits2, attEntered, attRelease, docManager };
+        };
+
+        // Part (a) — Codex R75 P1 #1: synchronous settings reconciliation inside `busyChanged(true)` on `n3`
+        for (const idShape of ["distinct-id", "same-id"] as const) {
+          const raw1 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const raw2 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              {
+                id: idShape === "distinct-id" ? "R2" : "R1",
+                name: "Remote2",
+                provider: "openai",
+                model: "other-model",
+                apiKey: "sk-2",
+              },
+            ],
+            defaultProvider: idShape === "distinct-id" ? "R2" : "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          for (const activity of ["clear", "direct"] as const) {
+            const env = await makeSwapEnv(raw1, raw2, "R76A_CLEARED_ATTACH");
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r76a-h1-${idShape}-${activity}`,
+              body: "R76A_CLEARED_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "a76.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r76a-n1-${idShape}-${activity}`, body: "R76A_N1", sender: { bot: false } };
+            const n2 = { id: `r76a-n2-${idShape}-${activity}`, body: "R76A_N2", sender: { bot: false } };
+            const n3 = { id: `r76a-n3-${idShape}-${activity}`, body: "R76A_N3", sender: { bot: false } };
+            store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            let reconcileOnNextBusy = false;
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: env.mgr1,
+              _settingsModel: env.fx1.sm,
+              _providerRegistry: env.fx1.provReg,
+              _documentManager: env.docManager,
+              _model: { id: `r76a-${idShape}-${activity}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: {
+                emit: (busy: boolean) => {
+                  if (busy && reconcileOnNextBusy) {
+                    reconcileOnNextBusy = false;
+                    realPersona._settingsModel = env.fx2.sm;
+                    realPersona._providerRegistry = env.fx2.provReg;
+                  }
+                },
+              },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await env.attEntered.promise;
+            realPersona._agent = env.mgr2;
+            env.attRelease.resolve();
+            await pN1;
+
+            if (activity === "clear") await env.mgr2.clearHistory();
+            else await env.mgr2.generateResponse("R76A_DIRECT_HISTORY");
+
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            reconcileOnNextBusy = true;
+            chatMessages.push(n3);
+            await realPersona._respond(n3.id, n3.body);
+
+            const n3Hit = env.hits2[env.hits2.length - 1] ?? "";
+            assert.ok(n3Hit.includes("R76A_N3"), `R76-A (a, ${idShape}, ${activity}): n3 dispatched`);
+            if (activity === "clear") {
+              assert.equal(
+                n3Hit.includes("R76A_CLEARED_PRIOR") || n3Hit.includes("R76A_CLEARED_ATTACH"),
+                false,
+                `R76-A (a, ${idShape}, clear): busyChanged(true) settings reconciliation MUST NOT resurrect cleared history`,
+              );
+            } else {
+              assert.ok(
+                n3Hit.includes("R76A_DIRECT_HISTORY"),
+                `R76-A (a, ${idShape}, direct): busyChanged(true) settings reconciliation MUST NOT overwrite direct history`,
+              );
+            }
+            env.fx1.dispose();
+            env.fx2.dispose();
+          }
+        }
+
+        // Part (b) — Codex R75 P1 #2: `n1` started while `mgr1.clearHistory()` is pending (`cancelAtStart.pc`),
+        // then swapped to `mgr2` during history attachment read
+        for (const idShape of ["distinct-id", "same-id"] as const) {
+          const raw1 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const raw2 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              {
+                id: idShape === "distinct-id" ? "R2" : "R1",
+                name: "Remote2",
+                provider: "openai",
+                model: "other-model",
+                apiKey: "sk-2",
+              },
+            ],
+            defaultProvider: idShape === "distinct-id" ? "R2" : "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          for (const activity of ["clear", "direct"] as const) {
+            const env = await makeSwapEnv(raw1, raw2, "R76B_CLEARED_ATTACH");
+            // Hold one stream on `mgr1` so `mgr1.clearHistory()` is pending (`pc === true`) when `n1` enters!
+            const s1Entered = createDeferred();
+            const s1Release = createDeferred();
+            let holdS1 = true;
+            const origC1 = env.fx1.provReg.createChatModel!.bind(env.fx1.provReg);
+            env.fx1.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const mdl = origC1(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  if (holdS1) {
+                    holdS1 = false;
+                    s1Entered.resolve();
+                    await s1Release.promise;
+                  }
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+            await env.mgr1.initializeAgent();
+
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r76b-h1-${idShape}-${activity}`,
+              body: "R76B_CLEARED_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "b76.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r76b-n1-${idShape}-${activity}`, body: "R76B_N1", sender: { bot: false } };
+            const n2 = { id: `r76b-n2-${idShape}-${activity}`, body: "R76B_N2", sender: { bot: false } };
+            const n3 = { id: `r76b-n3-${idShape}-${activity}`, body: "R76B_N3", sender: { bot: false } };
+            store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: env.mgr1,
+              _settingsModel: env.fx1.sm,
+              _providerRegistry: env.fx1.provReg,
+              _documentManager: env.docManager,
+              _model: { id: `r76b-${idShape}-${activity}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pPaused1 = env.mgr1.generateResponse("R76B_PAUSED_MGR1");
+            await s1Entered.promise;
+            const pClear1 = env.mgr1.clearHistory();
+            // Add a post-clear1 message with attachment so `n1` enters `_rebuildHistory` while `mgr1`'s
+            // `clearHistory()` is STILL pending (`cancelAtStart.pc === true`), then swap to `mgr2`!
+            const hPost = {
+              id: `r76b-hpost-${idShape}-${activity}`,
+              body: "R76B_POST_CLEAR1_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "b76p.txt", mimetype: "text/plain" }],
+            };
+            store.markRemoteMessages([hPost.id]);
+            chatMessages.splice(chatMessages.indexOf(n1), 0, hPost);
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await env.attEntered.promise;
+            realPersona._agent = env.mgr2;
+            s1Release.resolve();
+            env.attRelease.resolve();
+            await Promise.all([pPaused1, pClear1, pN1]);
+
+            if (activity === "clear") await env.mgr2.clearHistory();
+            else await env.mgr2.generateResponse("R76B_DIRECT_HISTORY");
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            realPersona._settingsModel = env.fx2.sm;
+            realPersona._providerRegistry = env.fx2.provReg;
+            chatMessages.push(n3);
+            await realPersona._respond(n3.id, n3.body);
+
+            const n3Hit = env.hits2[env.hits2.length - 1] ?? "";
+            assert.ok(n3Hit.includes("R76B_N3"));
+            if (activity === "clear") {
+              assert.equal(
+                n3Hit.includes("R76B_CLEARED_PRIOR") ||
+                  n3Hit.includes("R76B_POST_CLEAR1_PRIOR") ||
+                  n3Hit.includes("R76B_CLEARED_ATTACH"),
+                false,
+                `R76-A (b, ${idShape}, clear): mgr1 pending clear MUST NOT discard mgr2 clear protection`,
+              );
+            } else {
+              assert.ok(
+                n3Hit.includes("R76B_DIRECT_HISTORY"),
+                `R76-A (b, ${idShape}, direct): mgr1 pending clear MUST NOT discard mgr2 direct history protection`,
+              );
+            }
+            env.fx1.dispose();
+            env.fx2.dispose();
+          }
+        }
+
+        // Part (c) — Codex R75 P1 #3: swap managers during `n1`'s CURRENT-MESSAGE attachment read (no rebuild in flight)
+        for (const activity of ["clear", "direct", "untouched"] as const) {
+          const raw1 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const raw2 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R2", name: "Remote2", provider: "openai", model: "other-model", apiKey: "sk-2" },
+            ],
+            defaultProvider: "R2",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const env = await makeSwapEnv(raw1, raw2, "R76C_ATTACH");
+          const store = new LocalChatPrivacyStore();
+          const h1 = { id: `r76c-h1-${activity}`, body: "R76C_PRIOR_Q", sender: { bot: false } };
+          const n1 = {
+            id: `r76c-n1-${activity}`,
+            body: "R76C_N1_WITH_ATT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "cur.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: `r76c-n2-${activity}`, body: "R76C_N2", sender: { bot: false } };
+          const n3 = { id: `r76c-n3-${activity}`, body: "R76C_N3", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: env.mgr1,
+            _settingsModel: env.fx1.sm,
+            _providerRegistry: env.fx1.provReg,
+            _documentManager: env.docManager,
+            _model: { id: `r76c-${activity}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            // Already synchronized before `n1` so `_syncHistory` is a no-op and `n1` pauses in its OWN attachments!
+            _currentModelKey: "openai:model-r1" as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body, n1.attachments);
+          await env.attEntered.promise;
+          realPersona._agent = env.mgr2;
+          env.attRelease.resolve();
+          await pN1;
+          assert.equal(env.hits2.length, 0, `R76-A (c, ${activity}): swapped n1 makes 0 calls on mgr2`);
+
+          if (activity === "clear") await env.mgr2.clearHistory();
+          else if (activity === "direct") await env.mgr2.generateResponse("R76C_DIRECT_HISTORY");
+
+          if (activity === "untouched") {
+            realPersona._settingsModel = env.fx2.sm;
+            realPersona._providerRegistry = env.fx2.provReg;
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(env.hits2.length, 1);
+            assert.ok(
+              env.hits2[0].includes("R76C_PRIOR_Q"),
+              "R76-A (c, untouched): fresh replacement mgr2 recovers prior context cleanly",
+            );
+          } else {
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            realPersona._settingsModel = env.fx2.sm;
+            realPersona._providerRegistry = env.fx2.provReg;
+            chatMessages.push(n3);
+            await realPersona._respond(n3.id, n3.body);
+            const n3Hit = env.hits2[env.hits2.length - 1] ?? "";
+            assert.ok(n3Hit.includes("R76C_N3"));
+            if (activity === "clear") {
+              assert.equal(
+                n3Hit.includes("R76C_PRIOR_Q"),
+                false,
+                "R76-A (c, clear): swap during current-message attachments respects mgr2.clearHistory()",
+              );
+            } else {
+              assert.ok(
+                n3Hit.includes("R76C_DIRECT_HISTORY"),
+                "R76-A (c, direct): swap during current-message attachments preserves mgr2 direct history",
+              );
+            }
+          }
+          env.fx1.dispose();
+          env.fx2.dispose();
+        }
+
+        // Part (d) — Codex R75 P2: same-ID swap + clear, then `n2` (Local) -> `n3` (Remote) -> `n4` (Local)
+        // preserves post-clear Local context `n2` on `n4` while excluding pre-clear `h1`!
+        for (const reconcileBeforeN4 of [false, true] as const) {
+          const raw1 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const raw2 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R", name: "Remote2", provider: "openai", model: "other-model", apiKey: "sk-2" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const env = await makeSwapEnv(raw1, raw2, "R76D_CLEARED_ATTACH");
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r76d-h1-${reconcileBeforeN4}`,
+            body: "R76D_CLEARED_PRIOR",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "d76.txt", mimetype: "text/plain" }],
+          };
+          const n1 = { id: `r76d-n1-${reconcileBeforeN4}`, body: "R76D_N1", sender: { bot: false } };
+          const n2 = { id: `r76d-n2-${reconcileBeforeN4}`, body: "R76D_POST_CLEAR_LOCAL_N2", sender: { bot: false } };
+          const n3 = { id: `r76d-n3-${reconcileBeforeN4}`, body: "R76D_REMOTE_N3", sender: { bot: false } };
+          const n4 = { id: `r76d-n4-${reconcileBeforeN4}`, body: "R76D_LOCAL_N4", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: env.mgr1,
+            _settingsModel: env.fx1.sm,
+            _providerRegistry: env.fx1.provReg,
+            _documentManager: env.docManager,
+            _model: { id: `r76d-${reconcileBeforeN4}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body);
+          await env.attEntered.promise;
+          realPersona._agent = env.mgr2;
+          env.attRelease.resolve();
+          await pN1;
+          await env.mgr2.clearHistory();
+
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          chatMessages.push(n3);
+          await realPersona._respond(n3.id, n3.body, undefined, "R");
+          if (reconcileBeforeN4) {
+            realPersona._settingsModel = env.fx2.sm;
+            realPersona._providerRegistry = env.fx2.provReg;
+          }
+          chatMessages.push(n4);
+          await realPersona._respond(n4.id, n4.body, undefined, "L");
+
+          assert.equal(env.hits2.length, 3, `R76-A (d, rec=${reconcileBeforeN4}): n2, n3, n4 all dispatched`);
+          assert.equal(
+            env.hits2[1].includes("R76D_POST_CLEAR_LOCAL_N2"),
+            false,
+            `R76-A (d, rec=${reconcileBeforeN4}): Remote n3 never receives Local n2`,
+          );
+          assert.ok(
+            env.hits2[2].includes("R76D_POST_CLEAR_LOCAL_N2"),
+            `R76-A (d, rec=${reconcileBeforeN4}): Local n4 preserves post-clear Local context n2`,
+          );
+          assert.equal(
+            env.hits2[2].includes("R76D_CLEARED_PRIOR") || env.hits2[2].includes("R76D_CLEARED_ATTACH"),
+            false,
+            `R76-A (d, rec=${reconcileBeforeN4}): Local n4 still excludes pre-clear h1 & attachment`,
+          );
+          env.fx1.dispose();
+          env.fx2.dispose();
+        }
+
+        // Part (e) — Opus R75 P3-1: distinguishing empty-model test (`model: "m1"` -> `model: ""`, reconcile before `n3`)
+        {
+          const raw1 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "RemoteM1", provider: "openai", model: "m1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const raw2 = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "RemoteEmpty", provider: "openai", model: "", apiKey: "sk-2" },
+            ],
+            defaultProvider: "R1",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          for (const activity of ["clear", "direct"] as const) {
+            const env = await makeSwapEnv(raw1, raw2, "R76E_CLEARED_ATTACH");
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r76e-h1-${activity}`,
+              body: "R76E_CLEARED_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "e76.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r76e-n1-${activity}`, body: "R76E_N1", sender: { bot: false } };
+            const n2 = { id: `r76e-n2-${activity}`, body: "R76E_N2", sender: { bot: false } };
+            const n3 = { id: `r76e-n3-${activity}`, body: "R76E_N3", sender: { bot: false } };
+            store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: env.mgr1,
+              _settingsModel: env.fx1.sm,
+              _providerRegistry: env.fx1.provReg,
+              _documentManager: env.docManager,
+              _model: { id: `r76e-${activity}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await env.attEntered.promise;
+            realPersona._agent = env.mgr2;
+            env.attRelease.resolve();
+            await pN1;
+
+            if (activity === "clear") await env.mgr2.clearHistory();
+            else await env.mgr2.generateResponse("R76E_DIRECT_HISTORY");
+
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            realPersona._settingsModel = env.fx2.sm;
+            realPersona._providerRegistry = env.fx2.provReg;
+            chatMessages.push(n3);
+            await realPersona._respond(n3.id, n3.body);
+
+            const n3Hit = env.hits2[env.hits2.length - 1] ?? "";
+            assert.ok(n3Hit.includes("R76E_N3"));
+            if (activity === "clear") {
+              assert.equal(
+                n3Hit.includes("R76E_CLEARED_PRIOR") || n3Hit.includes("R76E_CLEARED_ATTACH"),
+                false,
+                "R76-A (e, clear): empty-model reconciliation on n3 does not resurrect cleared history",
+              );
+            } else {
+              assert.ok(
+                n3Hit.includes("R76E_DIRECT_HISTORY"),
+                "R76-A (e, direct): empty-model reconciliation on n3 preserves completed direct history",
+              );
+            }
+            env.fx1.dispose();
+            env.fx2.dispose();
+          }
+        }
+      }
     },
   );
 });
