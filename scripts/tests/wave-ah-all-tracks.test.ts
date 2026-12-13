@@ -14641,4 +14641,429 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       }
     },
   );
+
+  await t.test(
+    "Round 36 Codex P0 #1/#2/#3 & Opus P0: direct Local save during managed write fetch/validation, pre-install bound reload queued behind or outliving managed validation, and pluginChanged Local save during managed reload",
+    { timeout: 10_000 },
+    async () => {
+      const makeLocalAndRemoteProvReg = (counters: { chat: number; comp: number }) => {
+        const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+          ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+          [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+        ]);
+        const provReg: GuardableProviderRegistryLike & {
+          providers: Map<string, { id: string; name: string; models: string[] }>;
+          getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+        } = {
+          providers: providersMap,
+          getProviderInfo: (id: string) => providersMap.get(id),
+          createChatModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+            doStream: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+            },
+          }),
+          createCompletionModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+              return { content: [{ type: "text", text: "ok()" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+          }),
+        };
+        return provReg;
+      };
+
+      const remoteRaw = JSON.stringify(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        },
+        null,
+        2,
+      );
+      const localRaw = JSON.stringify(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        },
+        null,
+        2,
+      );
+
+      // Part A (Codex R35 P0 #1): direct connector.save(Local) during managed set("toolsEnabled", false)
+      // in BOTH post-save fetch phase AND validation phase -> 0 remote chat & completion calls BOTH during and after write!
+      for (const phase of ["fetch", "validate"] as const) {
+        const startupDone = createDeferred();
+        const phasePaused = createDeferred();
+        const phaseRelease = createDeferred();
+        let durableRaw = remoteRaw;
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+            if (fetchSeq === 3 && phase === "fetch") {
+              const snap = durableRaw;
+              phasePaused.resolve();
+              await phaseRelease.promise;
+              return { id: PLUGIN_ID, raw: snap, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector }) as unknown as {
+          _validate: (data: unknown) => Promise<void>;
+          connector: { save: (id: string, raw: string) => Promise<void> };
+          set: (id: string, key: string, value: unknown) => Promise<void>;
+          reload: (id: string) => Promise<unknown>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        if (phase === "validate") {
+          const origValidate = reg._validate.bind(reg);
+          let pauseOnce = true;
+          reg._validate = async (data: unknown) => {
+            if (pauseOnce) {
+              pauseOnce = false;
+              phasePaused.resolve();
+              await phaseRelease.promise;
+            }
+            return origValidate(data);
+          };
+        }
+
+        const setP = reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await phasePaused.promise;
+        await reg.connector.save(PLUGIN_ID, localRaw);
+
+        // During managed write: must already block remote dispatch!
+        await mgr.generateResponse("during-write").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, `Part A (${phase}, during): 0 remote chat calls`);
+        assert.equal(counters.comp, 0, `Part A (${phase}, during): 0 remote completion calls`);
+
+        phaseRelease.resolve();
+        await setP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        // After managed write: must remain fail-closed until fresh reload!
+        await mgr.generateResponse("after-write").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, `Part A (${phase}, after): 0 remote chat calls`);
+        assert.equal(counters.comp, 0, `Part A (${phase}, after): 0 remote completion calls`);
+        compGuard.dispose();
+      }
+
+      // Part B (Opus R35 P0 + Codex R35 P0 #2 Case 2): bound Remote reload queued behind managed Local validation
+      // inside the SAME managed attempt MUST NOT overwrite Local!
+      {
+        let sharedDurableRaw = remoteRaw;
+        const startupDone = createDeferred();
+        const managedFetchPaused = createDeferred();
+        const managedFetchRelease = createDeferred();
+        const preBoundFetchPaused = createDeferred();
+        const preBoundFetchRelease = createDeferred();
+        const localValidatePaused = createDeferred();
+        const localValidateRelease = createDeferred();
+        let fetchCount1 = 0;
+        const makeSharedConnector = (isFirst: boolean) => ({
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            if (isFirst) {
+              fetchCount1 += 1;
+              if (fetchCount1 === 2) queueMicrotask(() => startupDone.resolve());
+              if (fetchCount1 === 3) {
+                managedFetchPaused.resolve();
+                await managedFetchRelease.promise;
+                return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+              if (fetchCount1 === 4) {
+                const stale = remoteRaw;
+                preBoundFetchPaused.resolve();
+                await preBoundFetchRelease.promise;
+                return { id: PLUGIN_ID, raw: stale, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+            }
+            return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) sharedDurableRaw = raw;
+          },
+          async remove() {},
+        });
+        const reg1 = new SettingRegistryCtor({ connector: makeSharedConnector(true) }) as unknown as {
+          _validate: (data: unknown) => Promise<void>;
+          reload: (id: string) => Promise<unknown>;
+        };
+        const reg2 = new SettingRegistryCtor({ connector: makeSharedConnector(false) });
+        const sm1 = new AISettingsModelCtor({ settingRegistry: reg1 });
+        const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+        for (let i = 0; i < 200 && (!sm1._settings || !sm2._settings); i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preBoundReload = reg1.reload.bind(reg1);
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm1, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm1, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm1, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const origValidate = reg1._validate.bind(reg1);
+        let pauseLocalOnce = true;
+        reg1._validate = async (data: unknown) => {
+          if (pauseLocalOnce) {
+            pauseLocalOnce = false;
+            localValidatePaused.resolve();
+            await localValidateRelease.promise;
+          }
+          return origValidate(data);
+        };
+
+        const managedP = reg1.reload(PLUGIN_ID);
+        await managedFetchPaused.promise;
+        const preBoundP = preBoundReload(PLUGIN_ID);
+        await preBoundFetchPaused.promise;
+        await reg2.set(PLUGIN_ID, "defaultProvider", "L");
+        managedFetchRelease.resolve();
+        await localValidatePaused.promise;
+        // Release stale Remote preBound #4 while managed Local #3 is paused in _validate -> queues behind #3!
+        preBoundFetchRelease.resolve();
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        localValidateRelease.resolve();
+        await Promise.all([managedP, preBoundP]);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(sm1.config?.defaultProvider, "L", "Part B: bound Remote queued behind Local validation must NOT overwrite Local");
+        const freshMgr = factory.createAgent({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part B: 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part B: 0 remote completion calls");
+        compGuard.dispose();
+      }
+
+      // Part C (Codex R35 P0 #2 Case 1): bound Remote enters _validate, reg2 commits Local,
+      // managed reload fails (expiring token), then bound validation finishes -> 0 remote calls & converges to Local!
+      {
+        let sharedDurableRaw = remoteRaw;
+        const startupDone = createDeferred();
+        const managedFetchPaused = createDeferred();
+        const managedFetchRelease = createDeferred();
+        const boundValidatePaused = createDeferred();
+        const boundValidateRelease = createDeferred();
+        let fetchCount1 = 0;
+        const makeSharedConnector = (isFirst: boolean) => ({
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            if (isFirst) {
+              fetchCount1 += 1;
+              if (fetchCount1 === 2) queueMicrotask(() => startupDone.resolve());
+              if (fetchCount1 === 3) {
+                managedFetchPaused.resolve();
+                await managedFetchRelease.promise;
+                throw new Error("managed reload failed");
+              }
+              if (fetchCount1 === 4) {
+                return { id: PLUGIN_ID, raw: remoteRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+            }
+            return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) sharedDurableRaw = raw;
+          },
+          async remove() {},
+        });
+        const reg1 = new SettingRegistryCtor({ connector: makeSharedConnector(true) }) as unknown as {
+          _validate: (data: unknown) => Promise<void>;
+          reload: (id: string) => Promise<unknown>;
+        };
+        const reg2 = new SettingRegistryCtor({ connector: makeSharedConnector(false) });
+        const sm1 = new AISettingsModelCtor({ settingRegistry: reg1 });
+        const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+        for (let i = 0; i < 200 && (!sm1._settings || !sm2._settings); i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preBoundReload = reg1.reload.bind(reg1);
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm1, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm1, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm1, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const origValidate = reg1._validate.bind(reg1);
+        let pauseBoundOnce = true;
+        reg1._validate = async (data: unknown) => {
+          if (pauseBoundOnce) {
+            pauseBoundOnce = false;
+            boundValidatePaused.resolve();
+            await boundValidateRelease.promise;
+          }
+          return origValidate(data);
+        };
+
+        const managedP = reg1.reload(PLUGIN_ID);
+        await managedFetchPaused.promise;
+        const preBoundP = preBoundReload(PLUGIN_ID);
+        await boundValidatePaused.promise;
+        await reg2.set(PLUGIN_ID, "defaultProvider", "L");
+        managedFetchRelease.resolve();
+        await assert.rejects(() => managedP, /managed reload failed/);
+        boundValidateRelease.resolve();
+        await preBoundP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(sm1.config?.defaultProvider, "L", "Part C: bound Remote outliving failed managed token must recover durable Local");
+        const freshMgr = factory.createAgent({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part C: 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part C: 0 remote completion calls");
+        compGuard.dispose();
+      }
+
+      // Part D (Codex R35 P0 #3): direct connector.save(Local) from a pluginChanged listener
+      // during managed registry.reload() MUST NOT promote stale Remote or release locks!
+      {
+        const startupDone = createDeferred();
+        let durableRaw = remoteRaw;
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector }) as unknown as {
+          connector: { save: (id: string, raw: string) => Promise<void> };
+          pluginChanged: { connect: (fn: (sender: unknown, id: string) => void) => void };
+          reload: (id: string) => Promise<unknown>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        let saveFromPluginChangedP: Promise<void> | undefined;
+        let saveOnce = true;
+        reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && saveOnce) {
+            saveOnce = false;
+            saveFromPluginChangedP = reg.connector.save(PLUGIN_ID, localRaw);
+          }
+        });
+
+        await reg.reload(PLUGIN_ID);
+        await saveFromPluginChangedP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(sm.config?.defaultProvider, "L", "Part D: pluginChanged Local save must trigger fresh retry to Local");
+        const freshMgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part D: 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part D: 0 remote completion calls");
+        compGuard.dispose();
+      }
+    },
+  );
 });
