@@ -21014,17 +21014,30 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }
           return mdl;
         };
+        const attachEntered = createDeferred();
         const attachGate = createDeferred();
+        const r56dMsgs: Array<{ id: string; body?: string; sender?: { bot?: boolean } }> = [
+          { id: "d1", body: "PROMPT_FOR_R_ATTACH [ATTACH_FOR_R_ONLY]", sender: { bot: false } },
+          { id: "d2", body: "PROMPT_FOR_S", sender: { bot: false } },
+        ];
+        const r56dStore = new LocalChatPrivacyStore();
         const persona = {
           _agent: m,
           _settingsModel: fx.sm,
-          model: { id: "r56d-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          model: { id: "r56d-chat", messages: r56dMsgs },
+          async _rebuildHistory(msgs?: readonly { id?: string; body?: string; sender?: { bot?: boolean } }[]) {
+            const list = msgs ?? r56dMsgs;
+            (this._agent as unknown as { setHistory?: (h: unknown[]) => void }).setHistory?.(
+              list.map((msg) => ({ role: msg.sender?.bot ? "assistant" : "user", content: msg.body ?? "" })),
+            );
+          },
           async _respond(_msgId: string, body: string, attachments?: unknown[], provider?: string) {
             if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
               await this._agent.setActiveProvider(provider);
             }
             let content = body;
             if (attachments && attachments.length > 0) {
+              attachEntered.resolve();
               await attachGate.promise;
               content = `${body} [ATTACH_FOR_R_ONLY]`;
             }
@@ -21033,12 +21046,13 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         };
         installZeroEgressPersonaGuard(
           persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
-          new LocalChatPrivacyStore(),
+          r56dStore,
         );
 
-        // Part (a): R prompt with delayed attachment -> S prompt completes -> release attachment
+        // Part (a): R prompt with delayed attachment -> wait until attachment processing actually
+        // starts (Codex R56 P2) -> S prompt completes -> release attachment -> rebuildHistory + S prompt (Codex R56 P1 #1)
         const pR = persona._respond("d1", "PROMPT_FOR_R_ATTACH", [{ type: "file", value: "r.txt" }], "R");
-        for (let i = 0; i < 10; i++) await Promise.resolve();
+        await attachEntered.promise;
         await persona._respond("d2", "PROMPT_FOR_S", [], "S");
         attachGate.resolve();
         await pR;
@@ -21047,6 +21061,21 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           endpointHits.some((h) => h.model === "model-s" && (h.body.includes("PROMPT_FOR_R_ATTACH") || h.body.includes("ATTACH_FOR_R_ONLY"))),
           false,
           "R56-D (a): S NEVER receives R's prompt or attachment after async attachment delay",
+        );
+
+        // R57-B (Codex R56 P1 #1): Blocked R prompt MUST NOT be granted Remote provenance -> after
+        // rebuildHistory(), subsequent S prompt MUST NOT transmit PROMPT_FOR_R_ATTACH or ATTACH_FOR_R_ONLY!
+        assert.equal(
+          r56dStore.isMessageLocalOnly("r56d-chat", { id: "d1" }, () => false),
+          true,
+          "R57-B: blocked R prompt is NOT granted Remote provenance",
+        );
+        await persona._rebuildHistory();
+        await persona._respond("d2b", "FOLLOWUP_ON_S", [], "S");
+        assert.equal(
+          endpointHits.some((h) => h.model === "model-s" && (h.body.includes("PROMPT_FOR_R_ATTACH") || h.body.includes("ATTACH_FOR_R_ONLY"))),
+          false,
+          "R57-B: S NEVER receives blocked R prompt/attachment even after rebuildHistory()",
         );
 
         // Part (b): R -> undefined -> S overlapping switch
@@ -21075,13 +21104,13 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         fx.dispose();
       }
 
-      // R56-E (Codex R55 P2): Transient Local -> Remote init failure + `refreshSkills()` MUST drop
-      // the rebuilt stale Local agent so the first Remote retry runs on Remote (not Local) and does
-      // NOT rebind Local consent!
+      // R56-E (Codex R55 P2 + Opus R56 P3-3): Transient Local -> Remote init failure + `refreshSkills()`
+      // MUST drop the rebuilt stale Local agent so the first Remote retry runs on Remote (not Local)!
       {
         const fx = await createRealFixture({ initialRaw: localRaw });
         const mgr = fx.mgr as unknown as {
           _agent: unknown;
+          _initQueue?: Promise<unknown>;
           refreshSkills?: () => void;
           setActiveProvider: (id: string) => Promise<void>;
           generateResponse: (msg: string) => Promise<void>;
@@ -21116,7 +21145,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
 
         await mgr.setActiveProvider("R");
         mgr.refreshSkills?.();
-        await new Promise((r) => setTimeout(r, 15));
+        await mgr._initQueue;
         assert.equal(mgr._agent, null, "R56-E: guardedRebuildAgent dropped stale Local agent after refreshSkills");
 
         mgr.refreshSkills?.();
@@ -21124,6 +21153,243 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await persona._respond("e2", "second remote retry", [], "R");
         assert.equal(fx.counters.localChat, 1, "R56-E: 0 extra Local calls during Remote recovery");
         assert.equal(fx.counters.chat, 2, "R56-E: both Remote retries succeeded cleanly");
+        fx.dispose();
+      }
+
+      // R57-A (Codex R56 P0): Overlapping Remote + Local `_rebuildHistory` MUST scope Remote trust
+      // strictly to the filtered Remote rebuild and reject superseded rebuilds so a Local rebuild
+      // completing during an async Remote rebuild NEVER tags Local messages as Remote!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          setHistory: (h: unknown[]) => void;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const endpointHits: Array<{ model: string; body: string }> = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              endpointHits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const privacyStore = new LocalChatPrivacyStore();
+        const chatMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [
+          { id: "m-rem", body: "PUBLIC_REMOTE_MSG", sender: { bot: false } },
+          { id: "m-loc", body: "PRIVATE_LOCAL_MSG", sender: { bot: false } },
+        ];
+        privacyStore.markRemoteMessages(["m-rem"]);
+        privacyStore.markLocalChat("r57a-chat", ["m-loc"]);
+
+        const remoteRebuildPaused = createDeferred();
+        const remoteRebuildRelease = createDeferred();
+        let pauseRemoteOnce = true;
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r57a-chat", messages: chatMsgs },
+          async _rebuildHistory(msgs?: readonly { id?: string; body?: string; sender?: { bot?: boolean } }[]) {
+            const list = msgs ?? chatMsgs;
+            if (pauseRemoteOnce && !list.some((x) => x.id === "m-loc")) {
+              pauseRemoteOnce = false;
+              remoteRebuildPaused.resolve();
+              await remoteRebuildRelease.promise;
+            }
+            this._agent.setHistory(
+              list.map((x) => ({ role: x.sender?.bot ? "assistant" : "user", content: x.body ?? "" })),
+            );
+          },
+          async _respond(_msgId: string, body: string, _att?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          privacyStore,
+        );
+
+        // Start async Remote rebuild (pauses before calling this._agent.setHistory)
+        await mgr.setActiveProvider("R");
+        const pRemRebuild = persona._rebuildHistory(chatMsgs);
+        await remoteRebuildPaused.promise;
+
+        // While Remote rebuild is paused, switch to Local and run a Local rebuild!
+        await mgr.setActiveProvider("L");
+        await persona._rebuildHistory(chatMsgs);
+
+        // Release the superseded Remote rebuild, then switch to Remote S and send a prompt!
+        remoteRebuildRelease.resolve();
+        await pRemRebuild;
+        await mgr.setActiveProvider("S");
+        await persona._respond("m-s-after", "QUERY_ON_S", [], "S");
+
+        assert.equal(
+          endpointHits.some((h) => h.body.includes("PRIVATE_LOCAL_MSG")),
+          false,
+          "R57-A: overlapping Local rebuild during async Remote rebuild NEVER exposes PRIVATE_LOCAL_MSG to Remote",
+        );
+        fx.dispose();
+      }
+
+      // R57-C (Codex R56 P1 #2): When `_agent === null` on `"R"`, an `"R"` prompt passing entry check
+      // and pausing in `initializeAgent()` while switching to `"S"` MUST abort before streaming to `model-s`!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agent: unknown;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const endpointHits: Array<{ model: string; body: string }> = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              endpointHits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r57c-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _att?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        mgr._agent = null;
+        const initEntered = createDeferred();
+        const initRelease = createDeferred();
+        const origInit = mgr.initializeAgent.bind(mgr);
+        let pauseOnce = true;
+        mgr.initializeAgent = async () => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            initEntered.resolve();
+            await initRelease.promise;
+          }
+          return await origInit();
+        };
+
+        const pR = persona._respond("r57c-1", "FOR_R_ONLY_NULL_INIT", [], "R");
+        await initEntered.promise;
+        const pSwitchS = mgr.setActiveProvider("S");
+        initRelease.resolve();
+        await Promise.all([pR, pSwitchS]);
+
+        assert.equal(
+          endpointHits.some((h) => h.model === "model-s" && h.body.includes("FOR_R_ONLY_NULL_INIT")),
+          false,
+          "R57-C: R prompt paused in initializeAgent() NEVER streams to model-s after switch to S",
+        );
+        fx.dispose();
+      }
+
+      // R57-D (Codex R56 P1 #3): Initialize `"R"` (`model-r`), fail `"S"` init once, run `refreshSkills()`
+      // -> MUST drop stale `"R"` agent (`_agent === null`) so explicit `"S"` prompt hits `model-s` (0 hits on `model-r`)!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agent: unknown;
+          _initQueue?: Promise<unknown>;
+          initializeAgent: () => Promise<void>;
+          refreshSkills?: () => void;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const modelHits = { "model-r": 0, "model-s": 0 };
+        let failSOnce = true;
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          if (modelName === "model-s" && failSOnce) {
+            failSOnce = false;
+            throw new Error("Transient S init failure");
+          }
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              if (modelName === "model-r") modelHits["model-r"] += 1;
+              if (modelName === "model-s") modelHits["model-s"] += 1;
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+
+        await mgr.initializeAgent();
+        await mgr.generateResponse("r57d-warmup-r");
+        assert.equal(modelHits["model-r"], 1, "R57-D: model-r warmup succeeded");
+
+        await mgr.setActiveProvider("S");
+        mgr.refreshSkills?.();
+        await mgr._initQueue;
+        assert.equal(mgr._agent, null, "R57-D: guardedRebuildAgent dropped stale model-r agent after refreshSkills");
+
+        await mgr.generateResponse("r57d-prompt-s");
+        assert.equal(modelHits["model-r"], 1, "R57-D: 0 extra calls to stale model-r");
+        assert.equal(modelHits["model-s"], 1, "R57-D: S prompt dispatched to model-s cleanly");
         fx.dispose();
       }
     },
