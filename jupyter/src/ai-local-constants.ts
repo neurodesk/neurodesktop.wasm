@@ -2328,6 +2328,8 @@ function ensurePluginSettingsController(
   let latestProbeFetchSeq = 0;
   let latestManagedLoadFetchSeq = 0;
   let lastFailedReloadSeq = 0;
+  let lastManagedReloadAttemptSeq = 0;
+  let activeManagedFetchSlot: { consumed: boolean; fetchSeq: number } | undefined;
   let startupProbeFetchSeq = 0;
   let managedLoadSuperseded = false;
   let storagePluginReplaceEpoch = 0;
@@ -2345,10 +2347,25 @@ function ensurePluginSettingsController(
   const runManagedReload = async (targetPluginId: string): Promise<unknown> => {
     if (!origReload) return undefined;
     activeManagedLoadDepth += 1;
+    let attemptFetchSeq = 0;
+    lastManagedReloadAttemptSeq = 0;
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
         managedLoadSuperseded = false;
-        const res = await origReload(targetPluginId);
+        const fetchSlot = { consumed: false, fetchSeq: 0 };
+        activeManagedFetchSlot = fetchSlot;
+        let res: unknown;
+        try {
+          res = await origReload(targetPluginId);
+        } finally {
+          if (fetchSlot.fetchSeq > 0) {
+            attemptFetchSeq = fetchSlot.fetchSeq;
+            lastManagedReloadAttemptSeq = fetchSlot.fetchSeq;
+          }
+          if (activeManagedFetchSlot === fetchSlot) {
+            activeManagedFetchSlot = undefined;
+          }
+        }
         // Retry with a fresh fetch if a newer verification probe started or applied while
         // this managed reload's fetch was paused so stale Remote can never overwrite durable Local.
         if (!managedLoadSuperseded && lastStorageLoadSeq >= latestProbeFetchSeq) {
@@ -2365,9 +2382,14 @@ function ensurePluginSettingsController(
         `Durable reload for ${targetPluginId} was repeatedly superseded by newer storage reads.`,
       );
     } catch (err) {
-      lastFailedReloadSeq = Math.max(lastFailedReloadSeq, storageFetchSeq);
-      markFailureDirty(true);
-      notifyDurabilityStatusIfChanged();
+      const failedSeq = attemptFetchSeq;
+      if (failedSeq > 0) {
+        lastFailedReloadSeq = Math.max(lastFailedReloadSeq, failedSeq);
+      }
+      if (failedSeq === 0 || lastCommittedFetchSeq <= failedSeq) {
+        markFailureDirty(true);
+        notifyDurabilityStatusIfChanged();
+      }
       throw err;
     } finally {
       activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
@@ -2554,11 +2576,25 @@ function ensurePluginSettingsController(
     controller.rawContaminated ||
     (controller.pendingWrites === 0 && controller.hasPendingRegistrySave());
 
+  const isLocalActiveNow = (): boolean => {
+    if (isDurabilityUncertainNow()) return false;
+    const defId = controller.latestSettingsModel.config?.defaultProvider;
+    if (typeof defId !== "string" || defId.length === 0) return false;
+    return isLocalIdInProviders(
+      defId,
+      getSettingsProviders(controller.latestSettingsModel),
+      controller.knownLocalProviderIds,
+    );
+  };
+
   let lastPublishedUncertain = isDurabilityUncertainNow();
+  let lastPublishedLocalActive = isLocalActiveNow();
   const notifyDurabilityStatusIfChanged = (): boolean => {
     const nextUncertain = isDurabilityUncertainNow();
-    if (nextUncertain !== lastPublishedUncertain) {
+    const nextLocalActive = isLocalActiveNow();
+    if (nextUncertain !== lastPublishedUncertain || nextLocalActive !== lastPublishedLocalActive) {
       lastPublishedUncertain = nextUncertain;
+      lastPublishedLocalActive = nextLocalActive;
       emitLocalAiSettingsChange();
       return true;
     }
@@ -3069,30 +3105,49 @@ function ensurePluginSettingsController(
       controller.startupProbePromise = waiterPromise;
       controller.startupProbeResolve = resolveWaiter;
     }
+    const isProbeContextStillValid = (): boolean =>
+      myFetchSeq > lastCommittedFetchSeq &&
+      controller.writeEpoch === probeWriteEpoch &&
+      storageSaveCommitEpoch === probeSaveCommitEpoch &&
+      unmanagedSettlementEpoch === probeUnmEpoch &&
+      controller.pendingWrites === 0 &&
+      controller.unmanagedPendingSaves.size === 0 &&
+      !controller.hasPendingRegistrySave() &&
+      !unmanagedSawRoutingSave;
+    const failProbeClosed = (): void => {
+      if (!isProbeContextStillValid()) return;
+      if (myFetchSeq === latestProbeFetchSeq) {
+        lastFailedReloadSeq = Math.max(lastFailedReloadSeq, myFetchSeq);
+        markFailureDirty(true);
+      } else {
+        controller.uncertainLocalChatLock = true;
+        controller.uncertainLocalCompletionLock = true;
+      }
+      notifyDurabilityStatusIfChanged();
+    };
     origConnectorFetchBound(pluginId)
       .then(
         (fetched) => {
-          if (
-            myFetchSeq !== latestProbeFetchSeq ||
-            myFetchSeq <= lastCommittedFetchSeq ||
-            controller.writeEpoch !== probeWriteEpoch ||
-            storageSaveCommitEpoch !== probeSaveCommitEpoch ||
-            unmanagedSettlementEpoch !== probeUnmEpoch ||
-            controller.pendingWrites > 0 ||
-            controller.unmanagedPendingSaves.size > 0 ||
-            controller.hasPendingRegistrySave() ||
-            unmanagedSawRoutingSave
-          ) {
+          if (!isProbeContextStillValid()) {
             return;
           }
           const fetchedRaw = (fetched as { raw?: unknown } | null | undefined)?.raw;
-          if (typeof fetchedRaw !== "string") return;
+          if (typeof fetchedRaw !== "string") {
+            failProbeClosed();
+            return;
+          }
           const curRs =
             (controller.latestSettingsModel._settings as ObservableRawSettings | null | undefined) ??
             controller.latestRawSettings;
           const parsed = parseRawSettingsObject(curRs, fetchedRaw);
-          if (!parsed) return;
-          lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, myFetchSeq);
+          if (!parsed) {
+            failProbeClosed();
+            return;
+          }
+          const isLatestProbe = myFetchSeq === latestProbeFetchSeq;
+          if (isLatestProbe) {
+            lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, myFetchSeq);
+          }
           const durProviders = Array.isArray(parsed.providers)
             ? (parsed.providers as ReadonlyArray<LocalModelProviderConfigLike>)
             : [];
@@ -3127,11 +3182,13 @@ function ensurePluginSettingsController(
           const routingMatchesRaw = !hasRawRoutingMismatch(curRs);
           const fullRawMatches =
             fetchedRaw === curRaw || (parsedCurRaw !== undefined && deepJsonEqual(parsed, parsedCurRaw));
-          // Never allow an older probe to promote clean or release routing locks while a newer
-          // managed reload is pending or after a newer reload failed; however, a probe observing
-          // durable Local ALWAYS acquires fail-closed locks even while a retry is in flight.
+          // Never allow an older or superseded probe to promote clean or release routing locks
+          // while a newer probe or managed reload is pending or after a newer read failed;
+          // however, durable Local evidence ALWAYS acquires fail-closed routing locks.
           const canReleaseRoutingLocks =
-            myFetchSeq >= latestManagedLoadFetchSeq && myFetchSeq > lastFailedReloadSeq;
+            isLatestProbe &&
+            myFetchSeq >= latestManagedLoadFetchSeq &&
+            myFetchSeq > lastFailedReloadSeq;
 
           if (
             canReleaseRoutingLocks &&
@@ -3168,12 +3225,14 @@ function ensurePluginSettingsController(
             controller.uncertainLocalChatLock = true;
             controller.uncertainLocalCompletionLock = true;
           }
-          if (routingMatchesUser && routingMatchesRaw) {
+          if (canReleaseRoutingLocks && routingMatchesUser && routingMatchesRaw) {
             reconcileOptimisticDefaultSwitches(durDef, true);
           }
           notifyDurabilityStatusIfChanged();
         },
-        () => {},
+        () => {
+          failProbeClosed();
+        },
       )
       .finally(() => {
         if (opts.isStartup && waiterPromise && controller.startupProbePromise === waiterPromise) {
@@ -3929,9 +3988,11 @@ function ensurePluginSettingsController(
         try {
           acquireInFlightLocalLocks();
           activeManagedLoadDepth += 1;
+          activeManagedFetchSlot = { consumed: false, fetchSeq: 0 };
           try {
             await invoke(effectiveValue);
           } finally {
+            activeManagedFetchSlot = undefined;
             activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
           }
           defaultSwitchSucceeded = true;
@@ -4128,6 +4189,9 @@ function ensurePluginSettingsController(
         if (targetPlugin === pluginId) {
           storageSaveCommitEpoch += 1;
           lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
+          if (controller.pendingWrites > 0 && activeManagedLoadDepth > 0) {
+            activeManagedFetchSlot = { consumed: false, fetchSeq: 0 };
+          }
         }
         return res;
       };
@@ -4140,20 +4204,23 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origConnectorFetch(targetPlugin);
         }
-        const isManaged = activeManagedLoadDepth > 0;
+        const isManaged = Boolean(activeManagedFetchSlot && !activeManagedFetchSlot.consumed);
         const initiatedTrusted =
           isManaged ||
           controller.unmanagedPendingSaves.size > 0 ||
           controller.hasPendingRegistrySave();
+        const fetchSeq = ++storageFetchSeq;
         const fetchMeta = {
           isManaged,
-          fetchSeq: ++storageFetchSeq,
+          fetchSeq,
           saveCommitEpoch: storageSaveCommitEpoch,
           settleEpoch: unmanagedSettlementEpoch,
           managedOpEpoch: startedManagedOpEpoch,
         };
-        if (isManaged) {
-          latestManagedLoadFetchSeq = Math.max(latestManagedLoadFetchSeq, fetchMeta.fetchSeq);
+        if (isManaged && activeManagedFetchSlot) {
+          activeManagedFetchSlot.consumed = true;
+          activeManagedFetchSlot.fetchSeq = fetchSeq;
+          latestManagedLoadFetchSeq = Math.max(latestManagedLoadFetchSeq, fetchSeq);
         }
         const fetched = await origConnectorFetch(targetPlugin);
         if (initiatedTrusted && fetched && typeof fetched === "object") {
@@ -4292,6 +4359,7 @@ function ensurePluginSettingsController(
             if (!unserialized) {
               activeManagedLoadDepth += 1;
             }
+            let lastAttemptFetchSeq = 0;
             try {
               const fetchFn =
                 origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector);
@@ -4299,6 +4367,7 @@ function ensurePluginSettingsController(
                 const maxAttempts = unserialized ? 1 : 4;
                 for (let attempt = 0; attempt < maxAttempts; attempt++) {
                   const freshFetchSeq = ++storageFetchSeq;
+                  lastAttemptFetchSeq = freshFetchSeq;
                   if (!unserialized) {
                     latestManagedLoadFetchSeq = Math.max(latestManagedLoadFetchSeq, freshFetchSeq);
                   }
@@ -4383,9 +4452,13 @@ function ensurePluginSettingsController(
               }
             } catch (err) {
               if (!unserialized) {
-                lastFailedReloadSeq = Math.max(lastFailedReloadSeq, storageFetchSeq);
-                markFailureDirty(true);
-                notifyDurabilityStatusIfChanged();
+                if (lastAttemptFetchSeq > 0) {
+                  lastFailedReloadSeq = Math.max(lastFailedReloadSeq, lastAttemptFetchSeq);
+                }
+                if (lastAttemptFetchSeq === 0 || lastCommittedFetchSeq <= lastAttemptFetchSeq) {
+                  markFailureDirty(true);
+                  notifyDurabilityStatusIfChanged();
+                }
               }
               throw err;
             } finally {
@@ -4510,8 +4583,14 @@ function ensurePluginSettingsController(
             }
             return res;
           } catch (err) {
-            controller.durabilityUncertain = true;
-            notifyDurabilityStatusIfChanged();
+            if (
+              !controller.syncedWithDurable ||
+              lastManagedReloadAttemptSeq === 0 ||
+              lastCommittedFetchSeq <= lastManagedReloadAttemptSeq
+            ) {
+              controller.durabilityUncertain = true;
+              notifyDurabilityStatusIfChanged();
+            }
             throw err;
           } finally {
             controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
@@ -4580,10 +4659,16 @@ function ensurePluginSettingsController(
               notifyDurabilityStatusIfChanged();
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
-              // reload fails (protects against already-settled pre-existing failures as well).
-              controller.rawContaminated = true;
-              controller.durabilityUncertain = true;
-              notifyDurabilityStatusIfChanged();
+              // reload fails, unless a newer verification probe already verified clean state.
+              if (
+                !controller.syncedWithDurable ||
+                lastManagedReloadAttemptSeq === 0 ||
+                lastCommittedFetchSeq <= lastManagedReloadAttemptSeq
+              ) {
+                controller.rawContaminated = true;
+                controller.durabilityUncertain = true;
+                notifyDurabilityStatusIfChanged();
+              }
               throw new Error(
                 `Failed to reload durable Jupyternaut settings after an earlier save failure: ${
                   err instanceof Error ? err.message : String(err)
