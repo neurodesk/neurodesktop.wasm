@@ -171,6 +171,8 @@ interface LocalTurnGuardContext {
   readonly ss?: number;
   hit: boolean;
   st: boolean;
+  ds: boolean;
+  chk?: () => boolean;
   blk: boolean;
   px: boolean;
   readonly onS?: () => void;
@@ -233,6 +235,7 @@ function makeAmbiguousImplicitTurnGuard(
       }
     },
     st: false,
+    ds: false,
     blk: false,
     px: false,
   };
@@ -884,6 +887,15 @@ export function installZeroEgressAgentManagerGuard(
       if (isFirstStep) {
         if (owner) {
           owner.s = true;
+          if (owner.t) {
+            if (agentSnapshot.l) {
+              owner.t.ds = true;
+            } else {
+              const m = agentSnapshot.m;
+              const sig = args?.abortSignal;
+              owner.t.chk = () => isRemoteModelDispatchedForSignal(m, sig) !== false;
+            }
+          }
           if (matchedUserMsg !== undefined) {
             owner.u = matchedUserMsg;
             if (isObj(matchedUserMsg)) streamedUserMsgs.add(matchedUserMsg);
@@ -945,6 +957,7 @@ export function installZeroEgressAgentManagerGuard(
                       revertUnsentBeforeOutput(false, p.error);
                     } else if (p.type !== "start" && p.type !== "start-step") {
                       sawOutput = true;
+                      if (owner?.t) owner.t.ds = true;
                     }
                     if (p.type === K_TA) {
                       const toolName = p.toolCall?.toolName;
@@ -2020,7 +2033,36 @@ export function installZeroEgressPersonaGuard(
   type CancelSnap = ReturnType<ManagerPrivacyBridge["cs"]>;
   const wasCleared = (a: CancelSnap, b: CancelSnap): boolean =>
     a.pc || b.pc || b.ce !== a.ce || b.cc !== a.cc;
+  const hasBridgeActivity = (s: CancelSnap): boolean => s.ce > 0 || s.cc > 0 || s.pc || s.gs > 0;
+  const getModelKey = (m: GuardableAgentManager | undefined): string | undefined => {
+    const cfg = (m?._settingsModel ?? persona._settingsModel)?.getProvider?.(m?.activeProvider) as
+      | { provider?: string; model?: string }
+      | null
+      | undefined;
+    return isNonEmptyStr(cfg?.provider) && isNonEmptyStr(cfg?.model)
+      ? `${cfg.provider}:${cfg.model}`
+      : undefined;
+  };
+  const isTurnDispatched = (t: LocalTurnGuardContext): boolean => t.ds || Boolean(t.chk?.());
   const cancelledPromptIds = new Set<string>();
+  const pendingEntryTurns = new Set<{
+    id: string;
+    br?: ManagerPrivacyBridge;
+    ce?: number;
+    ss?: number;
+  }>();
+  const isTurnSnapCancelled = (
+    t: { br?: ManagerPrivacyBridge; ce?: number; ss?: number },
+    targetBridge: ManagerPrivacyBridge | undefined,
+    live: CancelSnap | undefined,
+  ): boolean => {
+    if (t.br && targetBridge && t.br !== targetBridge) return true;
+    const tLive = t.br ? t.br.cs() : live;
+    return Boolean(
+      tLive &&
+        ((t.ce !== undefined && tLive.ce !== t.ce) || (t.ss !== undefined && tLive.ss !== t.ss)),
+    );
+  };
   const isCancelledPromptId = (
     id: unknown,
     targetBridge: ManagerPrivacyBridge | undefined,
@@ -2028,14 +2070,11 @@ export function installZeroEgressPersonaGuard(
   ): boolean => {
     if (!isStr(id)) return false;
     if (cancelledPromptIds.has(id)) return true;
+    for (const p of pendingEntryTurns) {
+      if (p.id === id && isTurnSnapCancelled(p, targetBridge, live)) return true;
+    }
     for (const t of activeTurns) {
-      if (t.id !== id || t.st) continue;
-      if (t.br && targetBridge && t.br !== targetBridge) return true;
-      const tLive = t.br ? t.br.cs() : live;
-      if (
-        tLive &&
-        ((t.ce !== undefined && tLive.ce !== t.ce) || (t.ss !== undefined && tLive.ss !== t.ss))
-      ) {
+      if (t.id === id && !isTurnDispatched(t) && isTurnSnapCancelled(t, targetBridge, live)) {
         return true;
       }
     }
@@ -2043,17 +2082,27 @@ export function installZeroEgressPersonaGuard(
   };
   let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean }) | undefined;
   // Defer `_currentModelKey` recovery until the next `_respond` entry; any intervening clear or
-  // direct generation (`gs`) invalidates recovery rather than overwriting newer history (Codex R70/R71, Opus R71 P3-1).
+  // direct generation (`gs`) invalidates recovery AND syncs `_currentModelKey` to the live manager
+  // so a different replacement model never bypasses invalidation (Codex R71/R72 P1, Opus R71 P3-1).
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
     const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
     if (targetBridge !== pendingRebuild.b) {
       pendingRebuild = undefined;
+      const tbSnap = targetBridge?.cs();
+      if (tbSnap && hasBridgeActivity(tbSnap)) {
+        const mk = getModelKey(targetMgr);
+        if (mk) persona._currentModelKey = mk;
+      } else if (targetBridge) {
+        persona._currentModelKey = undefined;
+      }
       return;
     }
     const live = pendingRebuild.b.cs();
     if (wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
       pendingRebuild = undefined;
+      const mk = getModelKey(targetMgr);
+      if (mk) persona._currentModelKey = mk;
       return;
     }
     if (pendingRebuild.r || live.ss !== pendingRebuild.ss) {
@@ -2097,7 +2146,8 @@ export function installZeroEgressPersonaGuard(
       if (hasExplicitProviderArg && hasProviderLookup && !hasValidExplicitProvider) {
         // Explicit message selection (`metadata.model.id`) no longer resolves (deleted Remote or
         // Local provider): reject immediately rather than silently falling back to
-        // `mgr.activeProvider` (Codex R61 P1 #1).
+        // `mgr.activeProvider` (Codex R61 P1 #1, R72 P2 #3 & Opus R72 P3-1).
+        markCancelled();
         if (
           provider === LOCAL_ID ||
           seenLocalProviderIds.has(provider) ||
@@ -2180,46 +2230,54 @@ export function installZeroEgressPersonaGuard(
         return false;
       };
 
-      if (willSwitchProvider && targetProvider && mgr && isFn(mgr.setActiveProvider)) {
-        // Coordinate BOTH differing-ID and same-ID switches uniformly:
-        // - Overwrites `pendingSwitch` synchronously so stale switches are invalidated (Codex R54 P0-1, Opus R54 P3-1).
-        // - Clears `forwardedProviderArg` so `origRespond` never replays a superseded selection (Codex R52 P0-3).
-        // - Catches rejections defensively so `_onMessagesUpdated` batches never drop messages (Opus R54 P3-2).
-        forwardedProviderArg = undefined;
-        let swP: Promise<void>;
-        try {
-          swP = Promise.resolve(mgr.setActiveProvider(targetProvider)).catch(() => {});
-        } catch {
-          swP = Promise.resolve();
-        }
-        const entry = { id: targetProvider, p: swP };
-        pendingSwitch = entry;
-        try {
-          await swP;
-        } finally {
-          if (pendingSwitch === entry) {
-            pendingSwitch = undefined;
-          }
-        }
-        // If an explicit Local pick's target became non-Local (either switched away OR reassigned
-        // in-place to Remote — Codex R55 P0-3) or another call switched to a DIFFERENT non-Local
-        // endpoint / edited endpoint settings in place (Codex R57 P1 #4), block immediately.
-        if (checkSwitchedAway()) return;
-      } else if (
-        pendingSwitch &&
-        mgr?.activeProvider === pendingSwitch.id &&
-        (!targetProvider || targetProvider === pendingSwitch.id)
-      ) {
-        // Coordinate overlapping matching/unpicked prompts with an in-flight switch (both same-ID
-        // and differing-ID — Codex R53 P2-2 & R54 P2-2) so neither observes a stale `_agent` snapshot.
-        const inFlight = pendingSwitch;
-        await inFlight.p;
-        // Clear unconditionally once coordinated so a superseded waiter never replays a stale
-        // Remote pick after a newer Local switch (Codex R55 P0-1 & Opus R55 P1).
-        if (forwardedProviderArg === inFlight.id) {
+      const entryPendingRec = messageId
+        ? { id: messageId, br: entryBridge, ce: cancelAtEntry?.ce, ss: cancelAtEntry?.ss }
+        : undefined;
+      if (entryPendingRec) pendingEntryTurns.add(entryPendingRec);
+      try {
+        if (willSwitchProvider && targetProvider && mgr && isFn(mgr.setActiveProvider)) {
+          // Coordinate BOTH differing-ID and same-ID switches uniformly:
+          // - Overwrites `pendingSwitch` synchronously so stale switches are invalidated (Codex R54 P0-1, Opus R54 P3-1).
+          // - Clears `forwardedProviderArg` so `origRespond` never replays a superseded selection (Codex R52 P0-3).
+          // - Catches rejections defensively so `_onMessagesUpdated` batches never drop messages (Opus R54 P3-2).
           forwardedProviderArg = undefined;
+          let swP: Promise<void>;
+          try {
+            swP = Promise.resolve(mgr.setActiveProvider(targetProvider)).catch(() => {});
+          } catch {
+            swP = Promise.resolve();
+          }
+          const entry = { id: targetProvider, p: swP };
+          pendingSwitch = entry;
+          try {
+            await swP;
+          } finally {
+            if (pendingSwitch === entry) {
+              pendingSwitch = undefined;
+            }
+          }
+          // If an explicit Local pick's target became non-Local (either switched away OR reassigned
+          // in-place to Remote — Codex R55 P0-3) or another call switched to a DIFFERENT non-Local
+          // endpoint / edited endpoint settings in place (Codex R57 P1 #4), block immediately.
+          if (checkSwitchedAway()) return;
+        } else if (
+          pendingSwitch &&
+          mgr?.activeProvider === pendingSwitch.id &&
+          (!targetProvider || targetProvider === pendingSwitch.id)
+        ) {
+          // Coordinate overlapping matching/unpicked prompts with an in-flight switch (both same-ID
+          // and differing-ID — Codex R53 P2-2 & R54 P2-2) so neither observes a stale `_agent` snapshot.
+          const inFlight = pendingSwitch;
+          await inFlight.p;
+          // Clear unconditionally once coordinated so a superseded waiter never replays a stale
+          // Remote pick after a newer Local switch (Codex R55 P0-1 & Opus R55 P1).
+          if (forwardedProviderArg === inFlight.id) {
+            forwardedProviderArg = undefined;
+          }
+          if (checkSwitchedAway()) return;
         }
-        if (checkSwitchedAway()) return;
+      } finally {
+        if (entryPendingRec) pendingEntryTurns.delete(entryPendingRec);
       }
 
       const effectiveProviderId =
@@ -2303,6 +2361,7 @@ export function installZeroEgressPersonaGuard(
         ss: cancelAtEntry?.ss,
         hit: isLocal,
         st: false,
+        ds: false,
         blk: false,
         px: false,
         onS: () => {
@@ -2334,17 +2393,17 @@ export function installZeroEgressPersonaGuard(
         if (messageId) {
           inFlightRemotePromptIds.delete(messageId);
           // Exclude any undispatched turn (including pre-dispatch `beforeCheck()` aborts where
-          // `turn.st` was set but `blockGen` marked `turn.blk = true`, as well as pre-start
-          // Stop/Clear/bridge-swap cancellations — Codex R71 P2 #2 & Opus R71 P3-3).
+          // `turn.st` was set but `isTurnDispatched(turn)` is false, while preserving already-dispatched
+          // step-1 turns — Codex R71/R72 P2 & Opus R72 P3-2).
           if (
-            turn.blk ||
-            (!turn.st &&
-              (swappedBridgeAtEnd ||
-                Boolean(
-                  cancelAtEntry &&
-                    endCancel &&
-                    (endCancel.ce !== cancelAtEntry.ce || endCancel.ss !== cancelAtEntry.ss),
-                )))
+            !isTurnDispatched(turn) &&
+            (turn.blk ||
+              swappedBridgeAtEnd ||
+              Boolean(
+                cancelAtEntry &&
+                  endCancel &&
+                  (endCancel.ce !== cancelAtEntry.ce || endCancel.ss !== cancelAtEntry.ss),
+              ))
           ) {
             markCancelled();
           }
@@ -2432,7 +2491,14 @@ export function installZeroEgressPersonaGuard(
           }
           if (swappedBridge) {
             if (pendingRebuild?.seq === myRebuildSeq) {
-              pendingRebuild = b ? { b, ...b.cs(), seq: myRebuildSeq, r: true } : undefined;
+              const bSnap = b?.cs();
+              if (b && bSnap && !hasBridgeActivity(bSnap)) {
+                pendingRebuild = { b, ...bSnap, seq: myRebuildSeq, r: true };
+              } else {
+                pendingRebuild = undefined;
+                const mk = getModelKey(targetMgr);
+                if (mk) persona._currentModelKey = mk;
+              }
             }
             return;
           }

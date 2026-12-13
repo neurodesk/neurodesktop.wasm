@@ -1,6 +1,7 @@
 export const BROWSER_LOCAL_PROVIDER_ID = "neurodesk-browser-local";
 export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zero Egress)";
 const isArr = Array.isArray;
+const isObj = <T>(v: T): v is Extract<NonNullable<T>, object> => Boolean(v && typeof v === "object");
 const isStr = (v: unknown): v is string => typeof v === "string";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFn = (...args: any[]) => any;
@@ -322,7 +323,7 @@ export function markBrowserLocalLanguageModel(model: object): void {
 
 /** Returns true ONLY for language-model instances constructed by `createBrowserLocalLanguageModel` (or its lazy proxy). */
 export function isBrowserLocalLanguageModel(model: unknown): boolean {
-  return Boolean(model && typeof model === "object" && browserLocalLanguageModels.has(model));
+  return Boolean(isObj(model) && browserLocalLanguageModels.has(model));
 }
 
 export type LocalPrivacyQuotaWarningListener = (message: string) => void;
@@ -557,7 +558,7 @@ function parseRawSettingsObject(
   }
   try {
     const parsed = JSON.parse(rawText) as unknown;
-    if (parsed && typeof parsed === "object" && !isArr(parsed)) {
+    if (isObj(parsed) && !isArr(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {}
@@ -668,7 +669,7 @@ export function isRemoteModelDispatchedForSignal(
   signal: unknown,
 ): boolean | undefined {
   if (!model || typeof model !== "object" || !GUARDED_REMOTE_MODELS.has(model)) return undefined;
-  return Boolean(signal && typeof signal === "object" && DISPATCHED_ABORT_SIGNALS.has(signal));
+  return Boolean(isObj(signal) && DISPATCHED_ABORT_SIGNALS.has(signal));
 }
 
 function wrapRemoteModelDispatch(
@@ -690,7 +691,7 @@ function wrapRemoteModelDispatch(
     guardCheck();
     const sig = (args[0] as { abortSignal?: { aborted?: boolean } } | undefined)?.abortSignal;
     if (sig?.aborted) throw makeAbortError();
-    if (sig && typeof sig === "object") DISPATCHED_ABORT_SIGNALS.add(sig);
+    if (isObj(sig)) DISPATCHED_ABORT_SIGNALS.add(sig);
     return fn.apply(targetObj, args);
   };
   const wrapped = new Proxy(shadow, {
@@ -827,7 +828,7 @@ function getRemoteCompletionBlockReason(
       const immutableUser =
         rs?.plugin?.data?.user ??
         (pluginId ? rs?.registry?.plugins?.[pluginId]?.data?.user : undefined);
-      if (immutableUser && typeof immutableUser === "object") {
+      if (isObj(immutableUser)) {
         const userProviders = isArr(immutableUser.providers)
           ? (immutableUser.providers as ReadonlyArray<LocalModelProviderConfigLike>)
           : [];
@@ -1148,7 +1149,7 @@ function guardLiveChatManager(
   };
 
   const wrappedExistingCfg = wrapCfgModel(mgr._agentConfig as { model?: unknown } | null | undefined);
-  if (mgr._agent && typeof mgr._agent === "object") {
+  if (isObj(mgr._agent)) {
     guardAgentInstance(mgr._agent);
   }
 
@@ -1177,7 +1178,7 @@ function guardLiveChatManager(
         get: () => currentAgent,
         set: (next: LocalChatManagerLike["_agent"]) => {
           currentAgent = next;
-          if (next && typeof next === "object") {
+          if (isObj(next)) {
             guardAgentInstance(next);
           }
         },
@@ -1188,7 +1189,7 @@ function guardLiveChatManager(
       mgr._rebuildAgent = () => {
         wrapCfgModel(mgr._agentConfig as { model?: unknown } | null | undefined);
         const res = origRebuild();
-        if (mgr._agent && typeof mgr._agent === "object") {
+        if (isObj(mgr._agent)) {
           guardAgentInstance(mgr._agent);
         }
         return res;
@@ -1265,7 +1266,7 @@ export function setManagerLocalConsentBound(
 }
 
 export function isManagerLocalConsentBound(manager: object | null | undefined): boolean {
-  return Boolean(manager && typeof manager === "object" && LOCAL_CONSENT_BOUND_MANAGERS.has(manager));
+  return Boolean(isObj(manager) && LOCAL_CONSENT_BOUND_MANAGERS.has(manager));
 }
 
 function registerModelRuntime(
@@ -1324,7 +1325,7 @@ function isLocalConfiguredForAllChats(
     ? (rs?.plugin?.data?.user ??
       (pluginId ? rs?.registry?.plugins?.[pluginId]?.data?.user : undefined))
     : undefined;
-  const hasImmutableUser = Boolean(immutableUser && typeof immutableUser === "object");
+  const hasImmutableUser = Boolean(isObj(immutableUser));
   const userProviders =
     hasImmutableUser && isArr(immutableUser!.providers)
       ? (immutableUser!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
@@ -1339,7 +1340,7 @@ function isLocalConfiguredForAllChats(
     ? existingController!.unverifiedBaselineDefaultProvider
     : undefined;
   const composite = rs?.composite;
-  const hasComposite = Boolean(composite && typeof composite === "object");
+  const hasComposite = Boolean(isObj(composite));
   const persistedProviders =
     hasComposite && isArr(composite!.providers)
       ? (composite!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
@@ -1715,14 +1716,14 @@ function applyJsonSchemaDefaults(value: unknown, schema: Record<string, unknown>
   if (!schema || typeof schema !== "object") return value;
   if (isArr(value)) {
     const itemSchema = schema.items;
-    if (itemSchema && typeof itemSchema === "object" && !isArr(itemSchema)) {
+    if (isObj(itemSchema) && !isArr(itemSchema)) {
       return value.map((item) => applyJsonSchemaDefaults(item, itemSchema as Record<string, unknown>));
     }
     return value;
   }
   if (isPlainRecord(value)) {
     const props = schema.properties;
-    if (props && typeof props === "object" && !isArr(props)) {
+    if (isObj(props) && !isArr(props)) {
       const out: Record<string, unknown> = { ...value };
       for (const [k, propSchema] of Object.entries(props as Record<string, unknown>)) {
         if (!propSchema || typeof propSchema !== "object") continue;
@@ -2357,9 +2358,9 @@ function ensurePluginSettingsController(
       rs?.plugin?.schema ??
       (pluginId ? registry?.plugins?.[pluginId]?.schema : undefined);
     const props = rootSchema?.properties;
-    if (props && typeof props === "object" && !isArr(props)) {
+    if (isObj(props) && !isArr(props)) {
       const ps = (props as Record<string, unknown>).providers;
-      if (ps && typeof ps === "object" && !isArr(ps)) {
+      if (isObj(ps) && !isArr(ps)) {
         return ps as Record<string, unknown>;
       }
     }
@@ -3464,7 +3465,7 @@ function ensurePluginSettingsController(
       (!hasWrappedInternalLoad ||
         force ||
         verifiedStoragePluginData.get(currentData) === externalSaveActivityEpoch);
-    const hasImmutableUser = Boolean(currentData.user && typeof currentData.user === "object");
+    const hasImmutableUser = Boolean(isObj(currentData.user));
     const durableSource = hasImmutableUser ? currentData.user! : currentData.composite;
     const sourceProviders = isArr(durableSource?.providers)
       ? (durableSource.providers as ReadonlyArray<LocalModelProviderConfigLike>)
@@ -3671,7 +3672,7 @@ function ensurePluginSettingsController(
     const composite = rs?.composite;
     const internalCfg = (model as { _config?: Record<string, unknown> })._config;
     const mutableCfg =
-      internalCfg && typeof internalCfg === "object"
+      isObj(internalCfg)
         ? internalCfg
         : (model.config as Record<string, unknown> | undefined);
     const durableSnap = {
@@ -4895,7 +4896,7 @@ function ensurePluginSettingsController(
           // paused `connector.save()` / `connector.fetch()` on `queue`).
           await internalLoadChain.catch(() => {});
           const existingPlugin = registry.plugins?.[pluginId];
-          if (existingPlugin && typeof existingPlugin === "object") {
+          if (isObj(existingPlugin)) {
             forceTransformMeta.set(existingPlugin as object, {
               startEpoch: storagePluginReplaceEpoch,
               preExistingManagers: snapshotLiveManagers(),
@@ -5042,7 +5043,7 @@ function ensurePluginSettingsController(
           managedOpEpoch: startedManagedOpEpoch,
         };
         const fetched = await origConnectorFetch(targetPlugin);
-        if (initiatedTrusted && fetched && typeof fetched === "object") {
+        if (initiatedTrusted && isObj(fetched)) {
           trustedLoadMeta.set(fetched as object, fetchMeta);
         }
         return fetched;
@@ -5074,10 +5075,10 @@ function ensurePluginSettingsController(
             ? trustedLoadMeta.get(plugin as object)
             : undefined;
         const transformed = await origTransform(phase, plugin);
-        if (isForceInput && ftMetaAtStart && transformed && typeof transformed === "object") {
+        if (isForceInput && ftMetaAtStart && isObj(transformed)) {
           forceTransformPayloads.add(transformed as object);
           forceTransformMeta.set(transformed as object, ftMetaAtStart);
-        } else if (fetchMeta && transformed && typeof transformed === "object") {
+        } else if (fetchMeta && isObj(transformed)) {
           trustedLoadMeta.set(transformed as object, fetchMeta);
         }
         return transformed;
@@ -5196,13 +5197,13 @@ function ensurePluginSettingsController(
         const isForceTransformOfExisting =
           isTargetPlugin &&
           (data === registry.plugins?.[pluginId] ||
-            Boolean(data && typeof data === "object" && forceTransformPayloads.has(data as object)));
-        if (isForceTransformOfExisting && data && typeof data === "object") {
+            Boolean(isObj(data) && forceTransformPayloads.has(data as object)));
+        if (isForceTransformOfExisting && isObj(data)) {
           forceTransformPayloads.delete(data as object);
         }
         const fetchMeta =
-          data && typeof data === "object" ? trustedLoadMeta.get(data as object) : undefined;
-        if (fetchMeta && data && typeof data === "object") {
+          isObj(data) ? trustedLoadMeta.get(data as object) : undefined;
+        if (fetchMeta && isObj(data)) {
           trustedLoadMeta.delete(data as object);
         }
         const isTrustedPayload = Boolean(
@@ -5256,7 +5257,7 @@ function ensurePluginSettingsController(
                   isFn(registry._transform)
                     ? await registry._transform("fetch", fresh)
                     : fresh;
-                if (transformed && typeof transformed === "object") {
+                if (isObj(transformed)) {
                   trustedLoadMeta.delete(transformed as object);
                 }
                 if (unserialized) {
@@ -5416,7 +5417,7 @@ function ensurePluginSettingsController(
         }
         if (isForceTransformOfExisting) {
           const ftMeta =
-            data && typeof data === "object" ? forceTransformMeta.get(data as object) : undefined;
+            isObj(data) ? forceTransformMeta.get(data as object) : undefined;
           return runSerializedInternalLoad(async () => {
             // Only discard when a storage-backed load actually replaced `registry.plugins[pluginId]`
             // (never leaving the live `plugins[pluginId].data` blank after `origLoad` cleared it).
@@ -5428,7 +5429,7 @@ function ensurePluginSettingsController(
             }
             await origInternalLoad(data);
             const ftData = data.data ?? registry.plugins?.[pluginId]?.data;
-            if (ftData && typeof ftData === "object") {
+            if (isObj(ftData)) {
               forceTransformResultData.add(ftData);
               const ftProviders = ftData.composite?.providers;
               if (isArr(ftProviders)) {

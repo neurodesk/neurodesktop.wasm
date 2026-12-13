@@ -26378,12 +26378,13 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           const origSetProv = mgr.setActiveProvider.bind(mgr);
           let holdFirstL = true;
           mgr.setActiveProvider = async (id: string) => {
+            const res = await origSetProv(id);
             if (holdFirstL && id === "L") {
               holdFirstL = false;
               swEntered.resolve();
               await swRelease.promise;
             }
-            return await origSetProv(id);
+            return res;
           };
 
           const docManager = {
@@ -26538,6 +26539,572 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             hits[0].includes("R72D2_BEFORECHECK_PROMPT") || hits[0].includes("R72D2_BEFORECHECK_ATTACH"),
             false,
             "R72-A (d2): prompt stopped during Remote beforeCheck() is excluded from subsequent Local rebuild",
+          );
+          fx.dispose();
+        }
+      }
+
+      // R73-A (Codex R72 P1 #1, P1 #2, P2 #1, P2 #2, P2 #3 & Opus R72 P3-1):
+      // (a) Bridge swap -> activity (`clearHistory` OR completed/in-flight direct `generateResponse`) on
+      //     replacement `mgr2` BEFORE paused `mgr1` rebuild settles MUST NOT resurrect cleared attachments
+      //     or overwrite/abort direct generation on either Remote or Local!
+      // (b) Bridge swap to `mgr2` configured with a DIFFERENT model (`openai:other-model`) -> `clearHistory`
+      //     (or direct `generateResponse`) after swap settles MUST NOT allow `_syncHistory`'s model-key
+      //     mismatch to bypass recovery invalidation!
+      // (c) Overlapping Local rebuild AFTER Stop during Remote `beforeCheck()` BEFORE releasing startup
+      //     verification MUST NOT replay the stopped Remote prompt or its attachment!
+      // (d) Overlapping Local turn BEFORE releasing a stopped provider switch MUST NOT replay the
+      //     cancelled prompt or its attachment!
+      // (e) Explicit deleted-provider rejection (`"DELETED_PROVIDER"`) MUST record cancellation so a
+      //     subsequent Local rebuild does NOT replay the rejected prompt or its attachment!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const otherModelRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteOther", provider: "openai", model: "other-model", apiKey: "sk-other" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R72 P1 #1: replacement activity BEFORE paused `mgr1` rebuild settles
+        for (const mode of ["remote", "local"] as const) {
+          for (const activity of ["clear", "direct-completed", "direct-inflight"] as const) {
+            const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const fx2 = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const mgr1 = fx1.mgr as unknown as {
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+            };
+            const mgr2 = fx2.mgr as unknown as {
+              _history: unknown[];
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+              clearHistory: () => Promise<void>;
+              generateResponse: (msg: unknown) => Promise<void>;
+            };
+            const hits2: string[] = [];
+            const directEntered = createDeferred();
+            const directRelease = createDeferred();
+            let directAborted = false;
+            let holdDirect = false;
+            const origCreateChat2 = fx2.provReg.createChatModel!.bind(fx2.provReg);
+            fx2.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const mdl = origCreateChat2(id, cfg as never) as {
+                doStream?: (opts: { prompt?: unknown; abortSignal?: AbortSignal }) => Promise<unknown>;
+              };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  if (holdDirect) {
+                    holdDirect = false;
+                    directEntered.resolve();
+                    await directRelease.promise;
+                    if (opts?.abortSignal?.aborted) {
+                      directAborted = true;
+                      const e = new Error("Aborted");
+                      e.name = "AbortError";
+                      throw e;
+                    }
+                  }
+                  hits2.push(JSON.stringify(opts?.prompt ?? []));
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+            if (mode === "local") {
+              await mgr1.setActiveProvider("L");
+              await mgr2.setActiveProvider("L");
+            } else {
+              await mgr1.initializeAgent();
+              await mgr2.initializeAgent();
+            }
+
+            const attEntered = createDeferred();
+            const attRelease = createDeferred();
+            let calls = 0;
+            const docManager = {
+              findWidget: () => undefined,
+              services: {
+                contents: {
+                  get: async (filePath: string) => {
+                    calls += 1;
+                    if (calls === 1) {
+                      attEntered.resolve();
+                      await attRelease.promise;
+                    }
+                    return {
+                      name: filePath,
+                      path: filePath,
+                      type: "file",
+                      mimetype: "text/plain",
+                      format: "text",
+                      content: "R73A_PRESWAP_ATTACH",
+                    };
+                  },
+                },
+              },
+            };
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r73a-h1-${mode}-${activity}`,
+              body: "R73A_PRESWAP_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "p73a.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r73a-n1-${mode}-${activity}`, body: "R73A_N1", sender: { bot: false } };
+            const n2 = { id: `r73a-n2-${mode}-${activity}`, body: "R73A_N2", sender: { bot: false } };
+            if (mode === "remote") store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: mgr1,
+              _settingsModel: fx1.sm,
+              _providerRegistry: fx1.provReg,
+              _documentManager: docManager,
+              _model: { id: `r73a-${mode}-${activity}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await attEntered.promise;
+            realPersona._agent = mgr2;
+            realPersona._settingsModel = fx2.sm;
+            realPersona._providerRegistry = fx2.provReg;
+
+            if (activity === "clear") {
+              await mgr2.clearHistory();
+              attRelease.resolve();
+              await pN1;
+              chatMessages.push(n2);
+              await realPersona._respond(n2.id, n2.body);
+              assert.equal(hits2.length, 1);
+              assert.equal(
+                hits2[0].includes("R73A_PRESWAP_PRIOR") || hits2[0].includes("R73A_PRESWAP_ATTACH"),
+                false,
+                `R73-A (a, ${mode}, clear): clearHistory before swap settles MUST NOT resurrect cleared attachment`,
+              );
+            } else if (activity === "direct-completed") {
+              await mgr2.generateResponse("R73A_DIRECT_COMPLETED");
+              attRelease.resolve();
+              await pN1;
+              chatMessages.push(n2);
+              await realPersona._respond(n2.id, n2.body);
+              assert.equal(hits2.length, 2);
+              assert.ok(
+                hits2[1].includes("R73A_DIRECT_COMPLETED"),
+                `R73-A (a, ${mode}, direct-completed): direct history before swap settles MUST NOT be overwritten`,
+              );
+            } else {
+              holdDirect = true;
+              const pDirect = mgr2.generateResponse("R73A_DIRECT_INFLIGHT");
+              await directEntered.promise;
+              attRelease.resolve();
+              await pN1;
+              chatMessages.push(n2);
+              const pN2 = realPersona._respond(n2.id, n2.body);
+              for (let i = 0; i < 6; i++) await Promise.resolve();
+              directRelease.resolve();
+              await Promise.all([pDirect, pN2]);
+              assert.equal(
+                directAborted,
+                false,
+                `R73-A (a, ${mode}, direct-inflight): in-flight direct turn on mgr2 MUST NOT be aborted`,
+              );
+            }
+            fx1.dispose();
+            fx2.dispose();
+          }
+        }
+
+        // Part (b) — Codex R72 P1 #2: different replacement model (`openai:other-model`) cannot bypass invalidation
+        for (const activity of ["clear", "direct"] as const) {
+          const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const fx2 = await createRealFixture({ initialRaw: otherModelRaw });
+          const mgr1 = fx1.mgr as unknown as { initializeAgent: () => Promise<void> };
+          const mgr2 = fx2.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits2: string[] = [];
+          const origCreateChat2 = fx2.provReg.createChatModel!.bind(fx2.provReg);
+          fx2.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat2(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits2.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          let calls = 0;
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  calls += 1;
+                  if (calls === 1) {
+                    attEntered.resolve();
+                    await attRelease.promise;
+                  }
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: "R73B_CLEARED_ATTACH",
+                  };
+                },
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r73b-h1-${activity}`,
+            body: "R73B_CLEARED_PRIOR",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "b73.txt", mimetype: "text/plain" }],
+          };
+          const n1 = { id: `r73b-n1-${activity}`, body: "R73B_N1", sender: { bot: false } };
+          const n2 = { id: `r73b-n2-${activity}`, body: "R73B_N2", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr1,
+            _settingsModel: fx1.sm,
+            _providerRegistry: fx1.provReg,
+            _documentManager: docManager,
+            _model: { id: `r73b-${activity}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body);
+          await attEntered.promise;
+          realPersona._agent = mgr2;
+          realPersona._settingsModel = fx2.sm;
+          realPersona._providerRegistry = fx2.provReg;
+          attRelease.resolve();
+          await pN1;
+
+          if (activity === "clear") {
+            await mgr2.clearHistory();
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 1);
+            assert.equal(
+              hits2[0].includes("R73B_CLEARED_PRIOR") || hits2[0].includes("R73B_CLEARED_ATTACH"),
+              false,
+              "R73-A (b, clear): different replacement model MUST NOT bypass clear invalidation",
+            );
+          } else {
+            await mgr2.generateResponse("R73B_DIRECT_OTHER_MODEL");
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 2);
+            assert.ok(
+              hits2[1].includes("R73B_DIRECT_OTHER_MODEL"),
+              "R73-A (b, direct): different replacement model MUST NOT overwrite completed direct generation",
+            );
+          }
+          fx1.dispose();
+          fx2.dispose();
+        }
+
+        // Part (c) — Codex R72 P2 #1: overlapping Local turn AFTER Stop during Remote `beforeCheck()` BEFORE probe release
+        {
+          const probeEntered = createDeferred();
+          const probeRelease = createDeferred();
+          const fx = await createRealFixture({
+            initialRaw: twoRemoteRaw,
+            installGuards: false,
+            onFetch: async (n, currentRaw) => {
+              if (n === 2) {
+                probeEntered.resolve();
+                await probeRelease.promise;
+              }
+              return currentRaw;
+            },
+          });
+          const mgr = fx.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+          };
+          const hits: string[] = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await fx.installAllGuards(false);
+          await probeEntered.promise;
+          await mgr.initializeAgent();
+
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => ({
+                  name: filePath,
+                  path: filePath,
+                  type: "file",
+                  mimetype: "text/plain",
+                  format: "text",
+                  content: "R73C_BEFORECHECK_OVERLAP_ATT",
+                }),
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const c1 = {
+            id: "r73c-bc-overlap",
+            body: "R73C_BEFORECHECK_OVERLAP_PROMPT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "c73.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: "r73c-next-local", body: "R73C_NEXT_LOCAL", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [c1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: "r73c-bc-overlap", messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pC1 = realPersona._respond(c1.id, c1.body, c1.attachments);
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+          mgr.stopStreaming("Stop during beforeCheck()");
+          // Start overlapping Local turn BEFORE releasing `probeRelease`!
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          probeRelease.resolve();
+          await pC1;
+          assert.equal(hits.length, 1, "R73-A (c): only Local n2 dispatches");
+          assert.equal(
+            hits[0].includes("R73C_BEFORECHECK_OVERLAP_PROMPT") ||
+              hits[0].includes("R73C_BEFORECHECK_OVERLAP_ATT"),
+            false,
+            "R73-A (c): overlapping Local rebuild MUST NOT replay prompt stopped during pending beforeCheck()",
+          );
+          fx.dispose();
+        }
+
+        // Part (d) — Codex R72 P2 #2: overlapping Local turn BEFORE releasing a stopped provider switch
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+          };
+          const hits: string[] = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const swEntered = createDeferred();
+          const swRelease = createDeferred();
+          const origSetProv = mgr.setActiveProvider.bind(mgr);
+          let holdFirstL = true;
+          mgr.setActiveProvider = async (id: string) => {
+            const res = await origSetProv(id);
+            if (holdFirstL && id === "L") {
+              holdFirstL = false;
+              swEntered.resolve();
+              await swRelease.promise;
+            }
+            return res;
+          };
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => ({
+                  name: filePath,
+                  path: filePath,
+                  type: "file",
+                  mimetype: "text/plain",
+                  format: "text",
+                  content: "R73D_OVERLAP_SWITCH_ATT",
+                }),
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const c1 = {
+            id: "r73d-switch-overlap",
+            body: "R73D_OVERLAP_SWITCH_PROMPT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "d73.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: "r73d-next-local", body: "R73D_NEXT_LOCAL", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [c1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: "r73d-switch-overlap", messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pC1 = realPersona._respond(c1.id, c1.body, c1.attachments, "L");
+          await swEntered.promise;
+          mgr.stopStreaming("Stop during Local switch");
+          // Switch to R directly so n2's explicit "L" selection overwrites `pendingSwitch` and runs
+          // Local `_rebuildHistory([c1])` BEFORE `pC1`'s stopped switch promise resolves!
+          await mgr.setActiveProvider("R");
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          swRelease.resolve();
+          await pC1;
+          assert.equal(hits.length, 1, "R73-A (d): only n2 dispatches");
+          assert.equal(
+            hits[0].includes("R73D_OVERLAP_SWITCH_PROMPT") || hits[0].includes("R73D_OVERLAP_SWITCH_ATT"),
+            false,
+            "R73-A (d): overlapping Local turn before stopped provider switch settles excludes cancelled prompt & attachment",
+          );
+          fx.dispose();
+        }
+
+        // Part (e) — Codex R72 P2 #3 & Opus R72 P3-1: deleted explicit provider rejection excluded from Local rebuild
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as { initializeAgent: () => Promise<void> };
+          const hits: string[] = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => ({
+                  name: filePath,
+                  path: filePath,
+                  type: "file",
+                  mimetype: "text/plain",
+                  format: "text",
+                  content: "R73E_DELETED_PROVIDER_ATT",
+                }),
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const c1 = {
+            id: "r73e-deleted-prov",
+            body: "R73E_DELETED_PROVIDER_PROMPT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "e73.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: "r73e-next-local", body: "R73E_NEXT_LOCAL", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [c1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: "r73e-deleted-prov", messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          await realPersona._respond(c1.id, c1.body, c1.attachments, "DELETED_PROVIDER");
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          assert.equal(hits.length, 1, "R73-A (e): only n2 dispatches");
+          assert.equal(
+            hits[0].includes("R73E_DELETED_PROVIDER_PROMPT") || hits[0].includes("R73E_DELETED_PROVIDER_ATT"),
+            false,
+            "R73-A (e): explicit deleted-provider rejection is excluded from subsequent Local rebuild",
           );
           fx.dispose();
         }
