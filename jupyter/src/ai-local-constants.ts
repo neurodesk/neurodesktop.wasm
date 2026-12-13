@@ -2341,14 +2341,22 @@ function ensurePluginSettingsController(
   let activeExternalSaveDepth = 0;
   const activeExternalSaves = new Set<Promise<unknown>>();
   const MAX_RECOVERY_FEEDBACK_CHAIN = 4;
+  const RECOVERY_BACKOFF_MS = [0, 0, 0, 0, 60, 300, 1500, 5000] as const;
+  const RECOVERY_BACKOFF_QUIET_MS = 500;
   let externalSaveRecoveryScheduled = false;
   let pendingExternalSaveRecovery = false;
   let lastAttemptedRecoveryExtEpoch = -1;
-  let recoveryFeedbackCount = 0;
+  let causalFeedbackCount = 0;
+  let recoveryBackoffLevel = 0;
+  let lastRecoveryEmitAt = 0;
   let inRecoveryReloadDepth = 0;
   let recoveryEmittedPluginChanged = false;
+  let recoveryAwaitNotification = false;
   let recoveryFeedbackTurnOpen = false;
   let recoveryFeedbackTurnTimer: ReturnType<typeof setTimeout> | undefined;
+  let feedbackFetchTurnOpen = false;
+  let feedbackFetchTurnTimer: ReturnType<typeof setTimeout> | undefined;
+  const activeFeedbackFetches = new Set<number>();
   let pendingUnwrappedReloadEpochs: { readonly ext: number; readonly save: number } | undefined;
   let nextWriteId = 0;
   const pendingWriteIds = new Set<number>();
@@ -2391,6 +2399,7 @@ function ensurePluginSettingsController(
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
         managedLoadSuperseded = false;
+        recoveryAwaitNotification = false;
         const attemptSaveCommitEpoch = storageSaveCommitEpoch;
         const attemptExtEpoch = externalSaveActivityEpoch;
         attemptFetchSeq = ++storageFetchSeq;
@@ -2641,7 +2650,7 @@ function ensurePluginSettingsController(
         continue;
       }
       if (sw.targetId === restoredDefault) {
-        if (clearAllExceptTarget) {
+        if (clearAllExceptTarget && (sw.ownerWriteId !== undefined || !pendingUnwrappedReloadEpochs)) {
           pendingSwitches.splice(i, 1);
         }
         continue;
@@ -2694,11 +2703,28 @@ function ensurePluginSettingsController(
     extraTargetId?: unknown,
     extraProviders?: ReadonlyArray<LocalModelProviderConfigLike>,
   ): void => {
-    const isTargetLocal = (id: string): boolean =>
-      isLocalIdInProviders(id, getSettingsProviders(getModel()), knownLocalIds) ||
-      isLocalIdInProviders(id, lastDurableProviders, knownLocalIds) ||
-      isLocalIdInProviders(id, unverifiedBaselineProviders, knownLocalIds) ||
-      (Array.isArray(extraProviders) && isLocalIdInProviders(id, extraProviders, knownLocalIds));
+    const checkProviderListLocal = (
+      id: string,
+      list: ReadonlyArray<LocalModelProviderConfigLike> | undefined,
+    ): boolean | undefined => {
+      if (!Array.isArray(list)) return undefined;
+      const matches = list.filter((p) => p?.id === id);
+      if (matches.length === 0) return undefined;
+      return matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID);
+    };
+    // Classify each target authoritatively from its active/incoming provider list first so a
+    // Local provider ID reassigned to a Remote provider in an incoming payload is NEVER skipped.
+    const isTargetLocal = (id: string): boolean => {
+      const incoming = checkProviderListLocal(id, extraProviders);
+      if (incoming !== undefined) return incoming;
+      const cur = checkProviderListLocal(id, getSettingsProviders(getModel()));
+      if (cur !== undefined) return cur;
+      const dur = checkProviderListLocal(id, lastDurableProviders);
+      if (dur !== undefined) return dur;
+      const base = checkProviderListLocal(id, unverifiedBaselineProviders);
+      if (base !== undefined) return base;
+      return knownLocalIds.has(id);
+    };
     const targets: string[] = [];
     const curDefault = getModel().config?.defaultProvider;
     if (typeof curDefault === "string" && curDefault.length > 0 && !isTargetLocal(curDefault)) {
@@ -2742,6 +2768,7 @@ function ensurePluginSettingsController(
   };
   const openRecoveryFeedbackTurn = (): void => {
     recoveryEmittedPluginChanged = true;
+    recoveryAwaitNotification = true;
     recoveryFeedbackTurnOpen = true;
     if (recoveryFeedbackTurnTimer !== undefined) {
       clearTimeout(recoveryFeedbackTurnTimer);
@@ -2751,8 +2778,16 @@ function ensurePluginSettingsController(
       recoveryFeedbackTurnOpen = false;
     }, 0);
   };
-  const isRecoveryFeedbackCapped = (): boolean =>
-    recoveryFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN;
+  const openFeedbackFetchTurn = (): void => {
+    feedbackFetchTurnOpen = true;
+    if (feedbackFetchTurnTimer !== undefined) {
+      clearTimeout(feedbackFetchTurnTimer);
+    }
+    feedbackFetchTurnTimer = setTimeout(() => {
+      feedbackFetchTurnTimer = undefined;
+      feedbackFetchTurnOpen = false;
+    }, 0);
+  };
   const flushPendingUnwrappedReloadReconcile = (): void => {
     const epochs = pendingUnwrappedReloadEpochs;
     if (!epochs) return;
@@ -2760,7 +2795,6 @@ function ensurePluginSettingsController(
     if (
       syncedWithDurable &&
       hasNoPendingSaves() &&
-      storageSaveCommitEpoch === epochs.save &&
       externalSaveActivityEpoch === epochs.ext &&
       activeManagedLoadDepth === 0 &&
       !hasRawRoutingMismatch(controller.latestRawSettings) &&
@@ -2769,35 +2803,55 @@ function ensurePluginSettingsController(
       reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
     }
   };
+  let pendingRecoveryFromCausalOnly = false;
   const drainPendingExternalRecovery = (deferMacrotask = false): void => {
     if (syncedWithDurable) {
       pendingExternalSaveRecovery = false;
+      pendingRecoveryFromCausalOnly = false;
       return;
     }
     if (
       !pendingExternalSaveRecovery ||
       pendingWrites > 0 ||
       activeManagedLoadDepth > 0 ||
-      isRecoveryFeedbackCapped() ||
+      (pendingRecoveryFromCausalOnly && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) ||
       (deferMacrotask && externalSaveActivityEpoch === lastAttemptedRecoveryExtEpoch)
     ) {
       return;
     }
-    scheduleExternalSaveRecovery(deferMacrotask);
+    const causalOnly = pendingRecoveryFromCausalOnly;
+    pendingRecoveryFromCausalOnly = false;
+    scheduleExternalSaveRecovery(deferMacrotask, causalOnly);
   };
-  const scheduleExternalSaveRecovery = (deferMacrotask = false): void => {
+  const scheduleExternalSaveRecovery = (
+    deferMacrotask = false,
+    fromCausalFeedback = false,
+  ): void => {
     if (!canReload || !pluginId || !origReload) return;
+    if (fromCausalFeedback && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
     if (pendingWrites > 0 || activeManagedLoadDepth > 0) {
+      if (!pendingExternalSaveRecovery) {
+        pendingRecoveryFromCausalOnly = fromCausalFeedback;
+      } else if (!fromCausalFeedback) {
+        pendingRecoveryFromCausalOnly = false;
+      }
       pendingExternalSaveRecovery = true;
       return;
     }
-    if (externalSaveRecoveryScheduled || isRecoveryFeedbackCapped()) return;
+    if (externalSaveRecoveryScheduled) return;
     pendingExternalSaveRecovery = false;
+    pendingRecoveryFromCausalOnly = false;
     externalSaveRecoveryScheduled = true;
+    if (lastRecoveryEmitAt > 0 && Date.now() - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS) {
+      recoveryBackoffLevel = 0;
+    }
+    const backoffMs =
+      RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)];
+    const delayMs = backoffMs > 0 ? backoffMs : deferMacrotask ? 0 : -1;
     void (async () => {
       try {
-        if (deferMacrotask) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (delayMs >= 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
         }
         while (activeExternalSaves.size > 0 || unmanagedSaves.size > 0) {
           await Promise.allSettled([...activeExternalSaves, ...unmanagedSaves]);
@@ -2808,15 +2862,17 @@ function ensurePluginSettingsController(
       if (syncedWithDurable) return;
       if (!hasNoPendingSaves()) {
         pendingExternalSaveRecovery = true;
+        pendingRecoveryFromCausalOnly = false;
         return;
       }
       await controller.enqueue(async () => {
         if (syncedWithDurable) return;
         if (!hasNoPendingSaves()) {
           pendingExternalSaveRecovery = true;
+          pendingRecoveryFromCausalOnly = false;
           return;
         }
-        if (isRecoveryFeedbackCapped()) return;
+        if (fromCausalFeedback && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
         lastAttemptedRecoveryExtEpoch = externalSaveActivityEpoch;
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
@@ -2878,6 +2934,7 @@ function ensurePluginSettingsController(
         }
         const epochBefore = writeEpoch;
         recoveryEmittedPluginChanged = false;
+        recoveryAwaitNotification = false;
         inRecoveryReloadDepth += 1;
         try {
           const reloaded = await runManagedReload(pluginId);
@@ -2888,8 +2945,11 @@ function ensurePluginSettingsController(
           markFailureDirty(true);
         } finally {
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
+          recoveryAwaitNotification = false;
           if (recoveryEmittedPluginChanged) {
-            recoveryFeedbackCount += 1;
+            causalFeedbackCount += 1;
+            recoveryBackoffLevel += 1;
+            lastRecoveryEmitAt = Date.now();
           }
         }
         notifyDurabilityStatusIfChanged();
@@ -3749,7 +3809,8 @@ function ensurePluginSettingsController(
     if (wrapRegistry && pluginId && registry?.plugins && !(pluginId in registry.plugins)) {
       return invoke(value);
     }
-    recoveryFeedbackCount = 0;
+    causalFeedbackCount = 0;
+    recoveryBackoffLevel = 0;
 
     // Capture any pre-existing unmanaged `_saveQueue` promise BEFORE incrementing `pendingWrites`
     // so readiness stays fail-closed and this write drains it before preflight reload or save.
@@ -4408,6 +4469,7 @@ function ensurePluginSettingsController(
             storageSaveOrReloadFailed = true;
             preservePendingDefaultSwitchForRecovery = true;
             pendingExternalSaveRecovery = true;
+            pendingRecoveryFromCausalOnly = false;
             markFailureDirty(true);
             recordDependentFailure(
               key,
@@ -4642,13 +4704,15 @@ function ensurePluginSettingsController(
           activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
         let saveSucceeded = false;
+        let startedFromCausalFeedback = false;
         if (isExternalSave) {
           pendingUnwrappedReloadEpochs = undefined;
-          const startedFromRecoveryFeedback =
-            (inRecoveryReloadDepth > 0 && recoveryEmittedPluginChanged) ||
-            recoveryFeedbackTurnOpen;
-          if (!startedFromRecoveryFeedback) {
-            recoveryFeedbackCount = 0;
+          startedFromCausalFeedback =
+            (inRecoveryReloadDepth > 0 && recoveryAwaitNotification) ||
+            feedbackFetchTurnOpen ||
+            activeFeedbackFetches.size > 0;
+          if (!startedFromCausalFeedback) {
+            causalFeedbackCount = 0;
           }
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
@@ -4687,7 +4751,7 @@ function ensurePluginSettingsController(
               trackStaleDefaultDuringRecovery();
             }
             notifyDurabilityStatusIfChanged();
-            scheduleExternalSaveRecovery();
+            scheduleExternalSaveRecovery(false, startedFromCausalFeedback);
           }
         }
         if (targetPlugin === pluginId && !isExternalSave) {
@@ -4715,6 +4779,14 @@ function ensurePluginSettingsController(
         if (isManaged) {
           currentManagedAttemptMaxSeq = Math.max(currentManagedAttemptMaxSeq, fetchSeq);
         }
+        const isFeedbackFetch =
+          recoveryAwaitNotification ||
+          (!isManaged &&
+            inRecoveryReloadDepth === 0 &&
+            (recoveryFeedbackTurnOpen || feedbackFetchTurnOpen || activeFeedbackFetches.size > 0));
+        if (isFeedbackFetch) {
+          activeFeedbackFetches.add(fetchSeq);
+        }
         const fetchMeta = {
           isManaged,
           managedRunToken: isManaged ? activeManagedRunToken : 0,
@@ -4724,11 +4796,18 @@ function ensurePluginSettingsController(
           settleEpoch: unmanagedSettlementEpoch,
           managedOpEpoch: startedManagedOpEpoch,
         };
-        const fetched = await origConnectorFetch(targetPlugin);
-        if (initiatedTrusted && fetched && typeof fetched === "object") {
-          trustedLoadMeta.set(fetched as object, fetchMeta);
+        try {
+          const fetched = await origConnectorFetch(targetPlugin);
+          if (initiatedTrusted && fetched && typeof fetched === "object") {
+            trustedLoadMeta.set(fetched as object, fetchMeta);
+          }
+          return fetched;
+        } finally {
+          if (isFeedbackFetch) {
+            activeFeedbackFetches.delete(fetchSeq);
+            openFeedbackFetchTurn();
+          }
         }
-        return fetched;
       };
     }
     if (typeof registry._transform === "function") {
@@ -4854,11 +4933,7 @@ function ensurePluginSettingsController(
             : Array.isArray(loadedData?.user?.providers)
               ? (loadedData.user.providers as ReadonlyArray<LocalModelProviderConfigLike>)
               : undefined;
-          if (
-            typeof loadedDefault === "string" &&
-            loadedDefault.length > 0 &&
-            loadedDefault !== getModel().config?.defaultProvider
-          ) {
+          if (typeof loadedDefault === "string" && loadedDefault.length > 0) {
             trackStaleDefaultDuringRecovery(loadedDefault, loadedProviders);
           }
           if (
@@ -5167,7 +5242,8 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origReload(targetPlugin);
         }
-        recoveryFeedbackCount = 0;
+        causalFeedbackCount = 0;
+        recoveryBackoffLevel = 0;
         controller.watchUnmanagedPendingSave();
         pendingWrites += 1;
         controller.pendingRoutingWrites += 1;
