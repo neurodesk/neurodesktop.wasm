@@ -245,6 +245,19 @@ interface ApprovalBinding {
   isLocalModel: boolean;
 }
 
+const isRemoteSnapshot = (s: AgentBuildSnapshot): boolean =>
+  Boolean(s.providerId && s.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
+  (s.model !== undefined && !s.isLocalModel);
+
+const getLiveProviderCfg = (
+  mgr: GuardableAgentManager | null | undefined,
+  id: unknown = mgr?.activeProvider,
+): { id?: string; provider?: string } | null | undefined =>
+  typeof id === "string" && id.length > 0 ? mgr?._settingsModel?.getProvider?.(id) : undefined;
+
+const REMOTE_OPT_IN_MSG = "Neurodesk Local chat requires explicit Remote opt-in.";
+const APPROVAL_CHANGED_MSG = "Tool implementation or provider changed while approval was pending.";
+
 /**
  * Installs runtime zero-egress enforcement, per-stream approval-implementation binding,
  * bidirectional model-identity verification, non-aborting local-history isolation, and
@@ -329,9 +342,23 @@ export function installZeroEgressAgentManagerGuard(
     };
   };
 
-  // Tracks explicit per-chat Remote consent (`setActiveProvider(remote)`), distinct from automatic
-  // global default changes (Codex R51 P2 & R52 P0-2).
-  let explicitRemoteSelected = false;
+  // Counts in-flight explicit per-chat Remote switches (`setActiveProvider(remote)`), scoped strictly
+  // to the switch duration so concurrent Local turns during `Local -> Remote` do not rebind consent
+  // (Codex R51 P2), while later Local reassignments / turns still bind Local consent (Codex R53 P0-1, Opus R53 P1).
+  let pendingExplicitRemoteSwitches = 0;
+
+  const bindLocalConsentIfAllowed = (
+    mgr: GuardableAgentManager,
+    liveId: unknown = mgr.activeProvider,
+    liveCfg = getLiveProviderCfg(mgr, liveId),
+  ): void => {
+    if (typeof origSetActiveProvider === "function" && pendingExplicitRemoteSwitches === 0) {
+      setManagerLocalConsentBound(mgr, true);
+      if (liveCfg?.provider === BROWSER_LOCAL_PROVIDER_ID) {
+        recordManagerLocalProviderId(mgr, liveId);
+      }
+    }
+  };
 
   const isLocalBoundDispatchedRemotely = (
     mgr: GuardableAgentManager,
@@ -339,16 +366,12 @@ export function installZeroEgressAgentManagerGuard(
     forceLiveAgent = false,
   ): boolean => {
     const effectiveId = mgr.activeProvider;
-    const liveCfg =
-      typeof effectiveId === "string" && effectiveId.length > 0
-        ? mgr._settingsModel?.getProvider?.(effectiveId)
-        : undefined;
+    const liveCfg = getLiveProviderCfg(mgr, effectiveId);
     const liveIsLocal = liveCfg?.provider === BROWSER_LOCAL_PROVIDER_ID;
     // Establish Local consent before dispatch on empty-pin transitions (e.g. `setActiveProvider("")`
     // under Local default or automatic Remote -> Local default switch — Codex R52 P0-4).
-    if (liveIsLocal && typeof origSetActiveProvider === "function" && !explicitRemoteSelected) {
-      setManagerLocalConsentBound(mgr, true);
-      recordManagerLocalProviderId(mgr, effectiveId);
+    if (liveIsLocal) {
+      bindLocalConsentIfAllowed(mgr, effectiveId, liveCfg);
     }
     const consentBound = isManagerLocalConsentBound(mgr);
     if (!consentBound) return false;
@@ -357,24 +380,13 @@ export function installZeroEgressAgentManagerGuard(
     // stale Remote `_agentConfig`, allow `generateResponse()` to re-run `initializeAgent()` for live
     // Local `effectiveId` (Codex R51 P0-1 & R52 P2).
     const hasLiveAgent = forceLiveAgent || Boolean(mgr._agent);
-    if (
-      snap &&
-      hasLiveAgent &&
-      (Boolean(snap.providerId && snap.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
-        (snap.model !== undefined && !snap.isLocalModel))
-    ) {
+    if (snap && hasLiveAgent && isRemoteSnapshot(snap)) {
       return true;
     }
     if (liveCfg !== undefined && liveCfg !== null) {
       return consentBound && liveCfg.provider !== BROWSER_LOCAL_PROVIDER_ID;
     }
-    if (snap) return false;
-    const s = captureCurrentSnapshot();
-    return (
-      consentBound &&
-      (Boolean(s.providerId && s.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
-        (s.model !== undefined && !s.isLocalModel))
-    );
+    return !snap && consentBound && isRemoteSnapshot(captureCurrentSnapshot());
   };
 
   const isCurrentAgentStrictlyLocal = (): boolean => {
@@ -525,9 +537,7 @@ export function installZeroEgressAgentManagerGuard(
       }
       if (agentSnapshot.isLocalModel) {
         localHistoryTainted = true;
-        if (typeof origSetActiveProvider === "function" && !explicitRemoteSelected) {
-          setManagerLocalConsentBound(manager, true);
-        }
+        bindLocalConsentIfAllowed(manager);
         for (const t of activeGenerateTurns) {
           t.touchedLocal = true;
         }
@@ -766,28 +776,22 @@ export function installZeroEgressAgentManagerGuard(
         typeof provider === "string" && provider.length > 0
           ? provider
           : this._settingsModel?.config?.defaultProvider;
-      const selectedCfg =
-        typeof effectiveTargetId === "string" && effectiveTargetId.length > 0
-          ? this._settingsModel?.getProvider?.(effectiveTargetId)
-          : undefined;
+      const selectedCfg = getLiveProviderCfg(this, effectiveTargetId);
+      let enteredExplicitRemote = false;
       if (selectedCfg && selectedCfg.provider === BROWSER_LOCAL_PROVIDER_ID) {
         // Explicit Local selection (or `setActiveProvider("")` resolving to Local default)
         // binds Local-only consent (Codex R50 P0-1, R52 P0-4 & Opus R50 P2).
-        explicitRemoteSelected = false;
         setManagerLocalConsentBound(this, true);
         recordManagerLocalProviderId(this, effectiveTargetId);
-      } else if (typeof provider === "string" && provider.length === 0) {
-        // Unpinning to follow the global default clears explicit per-chat Remote opt-in without
-        // releasing any existing Local-only consent.
-        explicitRemoteSelected = false;
       } else if (
         typeof provider === "string" &&
         provider.length > 0 &&
         selectedCfg &&
         selectedCfg.provider !== BROWSER_LOCAL_PROVIDER_ID
       ) {
-        // Explicit selection of a currently-Remote provider grants Remote consent.
-        explicitRemoteSelected = true;
+        // Explicit selection of a currently-Remote provider grants Remote consent for this switch.
+        enteredExplicitRemote = true;
+        pendingExplicitRemoteSwitches += 1;
         setManagerLocalConsentBound(this, false);
       } else if (
         !selectedCfg &&
@@ -798,16 +802,35 @@ export function installZeroEgressAgentManagerGuard(
         // Minimal stub manager without `getProvider()`: treat explicit non-empty selection as opt-in.
         // When real `getProvider()` exists and returns undefined (deleted/unresolved ID), preserve
         // Local consent so later restoring that ID as Remote cannot bypass consent (Codex R51 P0-2).
-        explicitRemoteSelected = true;
+        enteredExplicitRemote = true;
+        pendingExplicitRemoteSwitches += 1;
         setManagerLocalConsentBound(this, false);
       }
-      const res = origSetActiveProvider.call(this, provider);
+      let res: void | Promise<void>;
+      try {
+        res = origSetActiveProvider.call(this, provider);
+      } catch (err) {
+        if (enteredExplicitRemote) {
+          pendingExplicitRemoteSwitches = Math.max(0, pendingExplicitRemoteSwitches - 1);
+        }
+        throw err;
+      }
       // Only force an extra initializeAgent on same-ID opt-in after a block (when Jupyternaut
       // would otherwise no-op because `_activeProvider` already equals `provider` — Codex R50 P3).
-      if (wasBlockedLocal && provider === prevPin && typeof this.initializeAgent === "function") {
-        return Promise.resolve(res).then(async () => {
-          await this.initializeAgent?.();
-        });
+      const needsExtraInit =
+        wasBlockedLocal && provider === prevPin && typeof this.initializeAgent === "function";
+      if (enteredExplicitRemote || needsExtraInit) {
+        return Promise.resolve(res)
+          .then(async () => {
+            if (needsExtraInit) {
+              await this.initializeAgent?.();
+            }
+          })
+          .finally(() => {
+            if (enteredExplicitRemote) {
+              pendingExplicitRemoteSwitches = Math.max(0, pendingExplicitRemoteSwitches - 1);
+            }
+          });
       }
       return res;
     };
@@ -816,7 +839,7 @@ export function installZeroEgressAgentManagerGuard(
   if (typeof origCreateModel === "function") {
     manager._createModel = async function guardedCreateModel(this: GuardableAgentManager) {
       if (isLocalBoundDispatchedRemotely(this)) {
-        throw new Error("Blocked remote model creation: Neurodesk Local chat requires explicit Remote opt-in.");
+        throw new Error(`Blocked remote model creation: ${REMOTE_OPT_IN_MSG}`);
       }
       return await origCreateModel.call(this);
     };
@@ -901,17 +924,29 @@ export function installZeroEgressAgentManagerGuard(
       // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
       // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
       const entrySnap = captureCurrentSnapshot();
+      const liveEntryId = this.activeProvider;
+      const liveEntryCfg = getLiveProviderCfg(this, liveEntryId);
+      // When a prior Local initialization transiently failed (`_agent === null`) while retaining a
+      // stale Remote `_agentConfig`, allow `origGenerateResponse` to re-run `initializeAgent()` for
+      // live Local `activeProvider`, AND retain Local turn origin across the async rebuild so a
+      // concurrent `setActiveProvider(remote)` aborts instead of dispatching this Local prompt remotely
+      // (Codex R53 P0-2 & P2-1).
+      const recoveringLocalWithoutAgent =
+        !this._agent && liveEntryCfg?.provider === BROWSER_LOCAL_PROVIDER_ID;
       if (isLocalBoundDispatchedRemotely(this, entrySnap)) {
         if (turn) {
           turn.generationBlocked = true;
           turn.touchedLocal = true;
         }
         localHistoryTainted = true;
-        const reason = "Blocked remote chat dispatch: Neurodesk Local chat requires explicit Remote opt-in.";
-        this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+        this._agentEvent?.emit?.({ type: "error", data: { error: new Error(`Blocked remote chat dispatch: ${REMOTE_OPT_IN_MSG}`) } });
         return;
       }
-      if (turn?.startedLocal && (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)) {
+      if (
+        turn?.startedLocal &&
+        !recoveringLocalWithoutAgent &&
+        (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)
+      ) {
         turn.generationBlocked = true;
         turn.touchedLocal = true;
         localHistoryTainted = true;
@@ -922,7 +957,11 @@ export function installZeroEgressAgentManagerGuard(
 
       if (turn) {
         turn.generationStarted = true;
-        if (entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID) {
+        if (
+          entrySnap.isLocalModel ||
+          entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID ||
+          recoveringLocalWithoutAgent
+        ) {
           turn.touchedLocal = true;
         }
         turn.onGenerationStart?.();
@@ -932,20 +971,25 @@ export function installZeroEgressAgentManagerGuard(
       turnDepth += 1;
       let startedAsLocal = false;
       if (turnDepth === 1) {
-        startedAsLocal = entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID;
-        activeTurnStartedLocal = entrySnap.isLocalModel;
+        startedAsLocal =
+          entrySnap.isLocalModel ||
+          entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID ||
+          recoveringLocalWithoutAgent;
+        activeTurnStartedLocal = entrySnap.isLocalModel || recoveringLocalWithoutAgent;
         activeTurnAbortedForProviderSwitch = false;
         if (startedAsLocal) {
           localHistoryTainted = true;
-          if (typeof origSetActiveProvider === "function" && !explicitRemoteSelected) {
-            setManagerLocalConsentBound(this, true);
-          }
+          bindLocalConsentIfAllowed(this, liveEntryId, liveEntryCfg);
           tagHistoryEntries(true);
         } else if (localHistoryTainted) {
           // Strip local-origin history directly BEFORE origGenerateResponse creates `_controller`
           // (never via `setHistory`, which aborts streaming), while keeping post-switch remote history.
           stripLocalHistoryInPlace();
         }
+      } else if (recoveringLocalWithoutAgent) {
+        startedAsLocal = true;
+        activeTurnStartedLocal = true;
+        localHistoryTainted = true;
       }
       try {
         return await origGenerateResponse.call(this, message);
@@ -1001,9 +1045,22 @@ export function installZeroEgressAgentManagerGuard(
 
   manager._rebuildAgent = function guardedRebuildAgent(this: GuardableAgentManager) {
     origRebuildAgent.call(this);
+    const self = this ?? manager;
+    const snap = captureCurrentSnapshot();
+    const liveCfg = getLiveProviderCfg(self);
+    if (
+      isManagerLocalConsentBound(self) &&
+      liveCfg?.provider === BROWSER_LOCAL_PROVIDER_ID &&
+      isRemoteSnapshot(snap)
+    ) {
+      // Stale Remote `_agentConfig` was rebuilt (e.g. by `refreshSkills()`) after a transient
+      // Local init failure: drop the rebuilt Remote agent without aborting a queued Local
+      // recovery turn so `!this._agent` re-runs Local init cleanly (Opus R53 P3-1).
+      self._agent = null;
+      return;
+    }
     wrapAgentStreamForApprovalBinding();
 
-    const snap = captureCurrentSnapshot();
     const localTurnSwitchedAway =
       (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) &&
       (!snap.isLocalModel || snap.modelProviderMismatch);
@@ -1021,7 +1078,7 @@ export function installZeroEgressAgentManagerGuard(
       for (const [toolCallId, binding] of [...pendingBindings.entries()]) {
         if (!matchesSnapshot(binding, snap)) {
           pendingBindings.delete(toolCallId);
-          this.rejectToolCall(toolCallId, "Tool implementation or provider changed while approval was pending.");
+          this.rejectToolCall(toolCallId, APPROVAL_CHANGED_MSG);
         }
       }
     }
@@ -1036,7 +1093,7 @@ export function installZeroEgressAgentManagerGuard(
       const binding = pendingBindings.get(toolCallId);
       if (binding && !matchesCurrentImplementation(binding)) {
         pendingBindings.delete(toolCallId);
-        this.rejectToolCall?.(toolCallId, "Tool implementation or provider changed while approval was pending.");
+        this.rejectToolCall?.(toolCallId, APPROVAL_CHANGED_MSG);
         return;
       }
       return origApproveToolCall.call(this, toolCallId, reason);
@@ -1436,7 +1493,7 @@ export function installZeroEgressPersonaGuard(
   if (typeof origRespond === "function") {
     let lastSeenProviderPick: string | undefined;
     const seenLocalProviderIds = new Set<string>();
-    let respondSeq = 0;
+    let pendingForwardedSwitch: { provider: string; promise: Promise<unknown> } | undefined;
     persona._respond = async function guardedPersonaRespond(
       this: GuardablePersona,
       messageId: string,
@@ -1444,9 +1501,10 @@ export function installZeroEgressPersonaGuard(
       attachments?: unknown[],
       provider?: string,
     ) {
-      const mySeq = ++respondSeq;
       const prevPick = lastSeenProviderPick;
-      lastSeenProviderPick = provider;
+      if (typeof provider === "string" && provider.length > 0) {
+        lastSeenProviderPick = provider;
+      }
       const chatKey = getChatKey();
       const mgr = getAgent();
       attachImplicitResolver(mgr);
@@ -1454,37 +1512,74 @@ export function installZeroEgressPersonaGuard(
       // called when `provider` resolves AND differs from `this._agent.activeProvider`. If the cached
       // agent is already local and `setActiveProvider` will be skipped, the turn still runs locally!
       const hasValidExplicitProvider = Boolean(provider && this._settingsModel?.getProvider?.(provider));
-      let willSwitchProvider = Boolean(hasValidExplicitProvider && mgr?.activeProvider !== provider);
-      let forwardedProviderArg: string | undefined = provider;
+      const pickIsLocal = Boolean(provider && isLocalProviderConfigId(provider));
+      // Fail-closed remembered-selection check (applies to BOTH same-ID forwarding AND differing-ID
+      // switches before passing `provider` to `origRespond` — Opus R52 P0, Codex R52 P0-1 & R53 P0-3):
+      // Once a provider ID has been used as Local in this chat/manager (or matches the previous turn's
+      // sticky InputModel metadata), picking that ID after an in-place Local->Remote edit cannot
+      // implicitly release Local consent (the user must pick a different Remote provider or opt in
+      // via AI Settings).
+      const isUntrustedStickyRemotePick = Boolean(
+        hasValidExplicitProvider &&
+          provider &&
+          !pickIsLocal &&
+          mgr &&
+          isManagerLocalConsentBound(mgr) &&
+          (provider === prevPick ||
+            seenLocalProviderIds.has(provider) ||
+            managerLocalProviderIds.get(mgr)?.has(provider)),
+      );
+      let forwardedProviderArg: string | undefined = isUntrustedStickyRemotePick ? undefined : provider;
+      let willSwitchProvider = Boolean(
+        hasValidExplicitProvider && !isUntrustedStickyRemotePick && mgr?.activeProvider !== provider,
+      );
       // Only forward a same-ID Remote opt-in when:
-      // 1. The pick actually CHANGED (`provider !== prevPick` — rejects sticky metadata from
-      //    `@jupyter/chat` InputModel after ID reassignment — Opus R52 P0 & Codex R52 P0-1),
-      // 2. The chat is default-following (`_activeProvider === ""`) and the picked ID was NEVER
-      //    previously used as Local in this chat, and
+      // 1. The pick is fresh & untainted (`!isUntrustedStickyRemotePick`),
+      // 2. The chat is default-following (`_activeProvider === ""`) and Local-consent-bound, and
       // 3. `forwardedProviderArg` is cleared to `undefined` so `origRespond` never replays a
-      //    superseded Remote selection after an overlapping Local pick (Codex R52 P0-3).
+      //    superseded Remote selection after an overlapping Local pick (Codex R52 P0-3), while
+      //    never dropping the message itself (Opus R53 P2).
       const mgrPin = (mgr as { _activeProvider?: unknown } | undefined)?._activeProvider;
       if (
         hasValidExplicitProvider &&
+        !isUntrustedStickyRemotePick &&
         !willSwitchProvider &&
         provider &&
-        provider !== prevPick &&
+        !pickIsLocal &&
         mgrPin === "" &&
         mgr &&
-        !seenLocalProviderIds.has(provider) &&
-        !managerLocalProviderIds.get(mgr)?.has(provider) &&
-        !isLocalProviderConfigId(provider) &&
         isManagerLocalConsentBound(mgr) &&
         typeof mgr.setActiveProvider === "function"
       ) {
         willSwitchProvider = true;
         forwardedProviderArg = undefined;
-        await mgr.setActiveProvider(provider);
-        if (mySeq !== respondSeq) {
-          return;
+        const swP = Promise.resolve(mgr.setActiveProvider(provider));
+        const swEntry = { provider, promise: swP };
+        pendingForwardedSwitch = swEntry;
+        try {
+          await swP;
+        } finally {
+          if (pendingForwardedSwitch === swEntry) {
+            pendingForwardedSwitch = undefined;
+          }
+        }
+      } else if (
+        pendingForwardedSwitch &&
+        (!forwardedProviderArg || forwardedProviderArg === pendingForwardedSwitch.provider)
+      ) {
+        // Coordinate overlapping matching/unpicked prompts with an in-flight forwarded Remote
+        // switch so neither prompt observes a stale Local `_agent` snapshot or gets lost
+        // (Codex R53 P2-2), while conflicting picks (e.g. Local `"L"`) bypass immediately.
+        const inFlight = pendingForwardedSwitch;
+        await inFlight.promise.catch(() => {});
+        if (forwardedProviderArg === inFlight.provider) {
+          forwardedProviderArg = undefined;
         }
       }
-      const effectiveProviderId = hasValidExplicitProvider ? provider : mgr?.activeProvider;
+      const effectiveProviderId =
+        forwardedProviderArg && this._settingsModel?.getProvider?.(forwardedProviderArg)
+          ? forwardedProviderArg
+          : mgr?.activeProvider;
       const startAgentLocal = isAgentStrictlyLocal(mgr);
       const isLocal =
         isLocalProviderConfigId(effectiveProviderId) || (!willSwitchProvider && startAgentLocal);
