@@ -1735,6 +1735,13 @@ function getInstalledPluginSettingsController(
   return undefined;
 }
 
+export function isKnownLocalProviderId(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  id: string | undefined,
+): boolean {
+  return Boolean(id && settingsModel && getInstalledPluginSettingsController(settingsModel)?.knownLocalProviderIds.has(id));
+}
+
 function computeObjectPatch(
   prevObj: Record<string, unknown>,
   nextObj: Record<string, unknown>,

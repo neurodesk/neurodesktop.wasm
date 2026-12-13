@@ -22897,6 +22897,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           initializeAgent: () => Promise<void>;
           setActiveProvider: (id: string) => Promise<void>;
           generateResponse: (msg: unknown) => Promise<void>;
+          textResponse: (messages: unknown[]) => Promise<string>;
         };
         const hits: Array<{ model: string; body: string }> = [];
         const errors: string[] = [];
@@ -22908,13 +22909,23 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
           const mdl = origCreateChat(id, cfg as never) as {
             doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            doGenerate?: (opts: { prompt?: unknown }) => Promise<unknown>;
           };
-          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
-            const origS = mdl.doStream.bind(mdl);
-            mdl.doStream = async (opts) => {
-              hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
-              return await origS(opts);
-            };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID) {
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            if (typeof mdl?.doGenerate === "function") {
+              const origG = mdl.doGenerate.bind(mdl);
+              mdl.doGenerate = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origG(opts);
+              };
+            }
           }
           return mdl;
         };
@@ -22957,6 +22968,18 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           true,
           `R62-A (${deletedTarget}): rejected message is NOT granted Remote provenance`,
         );
+        // Codex R62 P2: deleting an unvisited configured Local provider ID MUST still taint the
+        // chat as Local and block subsequent Remote `textResponse()` calls; deleting Remote must not.
+        assert.equal(
+          store.isLocalChat(`r62a-${deletedTarget}`),
+          deletedTarget === "L",
+          `R62-A (${deletedTarget}): positive Local chat taint matches deleted provider kind`,
+        );
+        if (deletedTarget === "L") {
+          const topic = await mgr.textResponse([{ role: "user", content: `R62A_FOR_${deletedTarget}` }]);
+          assert.equal(topic, "", "R62-A (L): subsequent Remote textResponse() is blocked and returns empty string");
+          assert.equal(hits.length, 0, "R62-A (L): Remote textResponse() hits ZERO Remote models");
+        }
         fx.dispose();
       }
 
@@ -23110,11 +23133,16 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
         const mgr = fx.mgr as unknown as {
           _agent: unknown;
+          _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
           initializeAgent: () => Promise<void>;
           setActiveProvider: (id: string) => Promise<void>;
           generateResponse: (msg: string) => Promise<void>;
         };
         const hits: string[] = [];
+        const errs: string[] = [];
+        mgr._agentEvent?.connect?.((_s, ev) => {
+          if (ev?.type === "error") errs.push(String(ev.data?.error?.message ?? ""));
+        });
         const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
         fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
           const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
@@ -23147,8 +23175,304 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await mgr.generateResponse("yes");
         rInitHold.resolve();
         await pR.catch(() => {});
-        assert.ok(hits.includes("model-s"), "R62-C (b): unsent queued R 'yes' does not abort valid S 'yes'");
+        assert.deepEqual(hits, ["model-s"], "R62-C (b): exact dispatch count is 1 model-s and 0 model-r");
+        assert.deepEqual(
+          errs,
+          ["Provider switched before response started."],
+          "R62-C (b): queued R emits clean provider-switch error (no null _controller TypeError)",
+        );
         fx.dispose();
+      }
+
+      // R63-A (Codex R62 P1 + Opus R62 P3-1):
+      // (a) Unsent prompts that fail BEFORE streaming while active Remote endpoint stays S (e.g.
+      //     recovery error / stopStreaming() while B finishes on S) NEVER gain Remote provenance,
+      //     NEVER stay in `_history`, and NEVER leak their attachment after switching to R;
+      //     meanwhile an unstopped A paused while B finishes on S streams cleanly without null-signal TypeError!
+      // (b) `streamArgs` WeakMap ownership survives an async outer `agent.stream` wrapper added by
+      //     `beginZeroEgressActivationBarrier(fx.sm, runtime).release()` on an already-built agent!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "S",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a-1): A paused on S with attachment; B streams & finishes on S; A fails pre-stream
+        // (init throws / stops) while S stays active -> A MUST NOT gain Remote provenance, `_history`
+        // is stripped, and switching to R NEVER transmits A's attachment!
+        for (const failMode of ["initThrow", "stopBeforeStream"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const store = new LocalChatPrivacyStore();
+          const chatMessages: Array<{ id: string; body?: string; sender?: { bot?: boolean } }> = [];
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: `r63a-${failMode}`, messages: chatMessages },
+            async _respond(msgId: string, body: string, attachments?: unknown[], provider?: string) {
+              chatMessages.push({ id: msgId, body, sender: { bot: false } });
+              if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+                await this._agent.setActiveProvider(provider);
+              }
+              const payload = attachments && attachments.length > 0
+                ? [
+                    { type: "text", text: body },
+                    { type: "file", data: "UjYzQV9TRUNSRVRfQVRUQUNI", mediaType: "text/plain" },
+                  ]
+                : body;
+              await this._agent.generateResponse(payload);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          mgr._agent = null;
+
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let initCalls = 0;
+          mgr.initializeAgent = async () => {
+            initCalls += 1;
+            if (initCalls === 2) {
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+              if (failMode === "initThrow") {
+                throw new Error("Simulated transient recovery error on S");
+              }
+            }
+            return await origInit();
+          };
+          const pRec = mgr.initializeAgent(); // call 1 -> builds S
+          const pA = persona._respond("r63a-a", "R63A_PROMPT_A", [{ type: "file", value: "sec.txt" }], "S");
+          await pRec;
+          await aInitEntered.promise;
+          if (failMode === "stopBeforeStream") {
+            mgr.stopStreaming("User cancelled A");
+          }
+          // B streams and finishes on S while A is still paused (and B's finally runs)!
+          await persona._respond("r63a-b", "R63A_PROMPT_B", [], "S");
+          aInitRelease.resolve();
+          await pA;
+
+          assert.equal(
+            hits.some((h) => h.body.includes("R63A_PROMPT_A") || h.body.includes("UjYzQV9TRUNSRVRfQVRUQUNI")),
+            false,
+            `R63-A (${failMode}): unsent A NEVER streamed to S`,
+          );
+          assert.equal(
+            store.isMessageLocalOnly(`r63a-${failMode}`, { id: "r63a-a" }, () => false),
+            true,
+            `R63-A (${failMode}): unsent A does NOT gain Remote provenance`,
+          );
+          assert.equal(
+            store.isMessageLocalOnly(`r63a-${failMode}`, { id: "r63a-b" }, () => false),
+            false,
+            `R63-A (${failMode}): streamed B retains Remote provenance`,
+          );
+          assert.equal(
+            JSON.stringify(mgr._history).includes("R63A_PROMPT_A") ||
+              JSON.stringify(mgr._history).includes("UjYzQV9TRUNSRVRfQVRUQUNI"),
+            false,
+            `R63-A (${failMode}): unsent A and its attachment are stripped from _history`,
+          );
+          await mgr.setActiveProvider("R");
+          await persona._respond("r63a-r", "R63A_PROMPT_R", [], "R");
+          const rHits = hits.filter((h) => h.model === "model-r");
+          assert.equal(rHits.length, 1, `R63-A (${failMode}): R received its own turn`);
+          assert.equal(
+            rHits.some((h) => h.body.includes("R63A_PROMPT_A") || h.body.includes("UjYzQV9TRUNSRVRfQVRUQUNI")),
+            false,
+            `R63-A (${failMode}): R NEVER receives unsent A prompt or attachment`,
+          );
+          fx.dispose();
+        }
+
+        // Part (a-2): Paused A on S + B finishes on S (clearing shared _controller) + A resumes on S
+        // -> per-generation `_controller` isolation prevents null-signal TypeError so A streams cleanly to S!
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+            initializeAgent: () => Promise<void>;
+            generateResponse: (msg: string) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const errs: string[] = [];
+          mgr._agentEvent?.connect?.((_s, ev) => {
+            if (ev?.type === "error") errs.push(String(ev.data?.error?.message ?? ""));
+          });
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let initCalls = 0;
+          mgr.initializeAgent = async () => {
+            initCalls += 1;
+            if (initCalls === 2) {
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pRec = mgr.initializeAgent();
+          const pA = mgr.generateResponse("R63A_ALIVE_A");
+          await pRec;
+          await aInitEntered.promise;
+          await mgr.generateResponse("R63A_ALIVE_B");
+          aInitRelease.resolve();
+          await pA;
+          assert.deepEqual(errs, [], "R63-A (a-2): ZERO null-signal TypeErrors when B finishes before A streams");
+          assert.equal(
+            hits.filter((h) => h.model === "model-s" && h.body.includes("R63A_ALIVE_A")).length,
+            1,
+            "R63-A (a-2): A streams cleanly to S once released",
+          );
+          fx.dispose();
+        }
+
+        // Part (b) (Opus R62 P3-1): Async outer `agent.stream` wrapper added by activation barrier
+        // on an already-built agent MUST NOT lose `directGen` ownership for out-of-order `"same"` turns!
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            generateResponse: (msg: string) => Promise<void>;
+          };
+          const bStreamEntered = createDeferred();
+          const bStreamRelease = createDeferred();
+          let pauseB = true;
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                if (modelName === "model-s" && pauseB) {
+                  pauseB = false;
+                  bStreamEntered.resolve();
+                  await bStreamRelease.promise;
+                }
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r63b-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string, _att?: unknown[], provider?: string) {
+              if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+                await this._agent.setActiveProvider(provider);
+              }
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          // Trigger activation barrier on already-built agent -> wraps `agent.stream` with async outer wrapper!
+          const barrier = beginZeroEgressActivationBarrier(fx.sm, {
+            getLiveManagers: () => [mgr as never],
+          });
+          barrier.release();
+
+          // Now run out-of-order `"same"` turns A (paused in recovery) & B (streams first through wrapped agent)!
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let initCalls = 0;
+          mgr.initializeAgent = async () => {
+            initCalls += 1;
+            if (initCalls === 1) {
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const savedAgent = mgr._agent;
+          mgr._agent = null;
+          const pA = persona._respond("r63b-a", "same", [], "S");
+          await aInitEntered.promise;
+          mgr._agent = savedAgent; // Restore barrier-wrapped agent so B enters stream through outer async wrapper!
+          const pB = persona._respond("r63b-b", "same", [], "S");
+          await bStreamEntered.promise;
+          const pSwitchR = mgr.setActiveProvider("R");
+          bStreamRelease.resolve();
+          aInitRelease.resolve();
+          await Promise.all([pA, pB, pSwitchR]);
+
+          assert.equal(
+            store.isMessageLocalOnly("r63b-chat", { id: "r63b-a" }, () => false),
+            true,
+            "R63-A (b): unsent A keeps local-only status even behind async barrier stream wrapper",
+          );
+          assert.equal(
+            store.isMessageLocalOnly("r63b-chat", { id: "r63b-b" }, () => false),
+            false,
+            "R63-A (b): streamed B retains Remote provenance behind async barrier stream wrapper",
+          );
+          fx.dispose();
+        }
       }
     },
   );
