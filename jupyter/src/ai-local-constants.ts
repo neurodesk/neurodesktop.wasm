@@ -871,18 +871,45 @@ function isLocalConfiguredForAllChats(
 ): boolean {
   if (!settingsModel) return false;
   const activeId = settingsModel.config?.defaultProvider;
-  if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
-  // Fail-safe for remote dispatch blocking: treat an ID as local whenever ANY matching entry is
-  // `neurodesk-browser-local` so ambiguous duplicate IDs (e.g. local first, remote second) never
-  // unblock cached remote chat models.
-  const isLocalId = (id: string | undefined): boolean =>
-    Boolean(id && list.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
-  if (!isLocalId(activeId)) return false;
+  const existingController = getInstalledPluginSettingsController(settingsModel);
+  const durableProviders = existingController?.hasVerifiedDurableSnapshot
+    ? existingController.lastDurableProviders
+    : [];
+  const durableDefault = existingController?.hasVerifiedDurableSnapshot
+    ? existingController.lastDurableDefaultProvider
+    : undefined;
+  const composite = (settingsModel._settings as ObservableRawSettings | null | undefined)?.composite;
+  const persistedProviders = Array.isArray(composite?.providers)
+    ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+    : [];
+  const persistedDefault =
+    typeof composite?.defaultProvider === "string" ? composite.defaultProvider : undefined;
+
+  // Fail-safe for remote dispatch blocking:
+  // 1. Treat an ID as local whenever ANY matching entry is `neurodesk-browser-local` so ambiguous
+  //    duplicate IDs never unblock cached remote chat models.
+  // 2. Also treat routing as local while durable/persisted state still routes default chat to a
+  //    local provider so an unpersisted in-memory splice (e.g. pending `removeProvider(localId)`
+  //    that may fail to persist) never opens a remote dispatch window before durable confirmation.
+  const isLocalIn = (
+    id: string | undefined,
+    providers: ReadonlyArray<LocalModelProviderConfigLike>,
+  ): boolean =>
+    Boolean(id && providers.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+  const isLocalIdAnywhere = (id: string | undefined): boolean =>
+    isLocalIn(id, list) || isLocalIn(id, durableProviders) || isLocalIn(id, persistedProviders);
+
+  const defaultIsLocal =
+    isLocalIn(activeId, list) ||
+    isLocalIn(durableDefault, durableProviders) ||
+    isLocalIn(persistedDefault, persistedProviders);
+  if (!defaultIsLocal) return false;
   if (runtime?.hasUntrackedManagers?.()) return false;
   const managers = runtime?.getLiveManagers?.() ?? [];
+  const fallbackDefaultId = activeId || durableDefault || persistedDefault;
   for (const mgr of managers) {
-    if (!isLocalId(mgr.activeProvider || activeId)) return false;
+    if (!isLocalIdAnywhere(mgr.activeProvider || fallbackDefaultId)) return false;
   }
   return true;
 }
@@ -1001,6 +1028,9 @@ interface ObservableRawSettings {
     set?: (pluginId: string, key: string, value: unknown) => Promise<void>;
     remove?: (pluginId: string, key: string) => Promise<void>;
     upload?: (pluginId: string, raw: string) => Promise<void>;
+    _load?: (data: { id?: string; raw?: string; data?: PluginDataSnapshot; schema?: Record<string, unknown> }) => Promise<void>;
+    _transform?: (phase: string, plugin: unknown) => Promise<unknown>;
+    connector?: { fetch?: (pluginId: string) => Promise<unknown> };
     validator?: { validateData?: (plugin: Record<string, unknown>, populate?: boolean) => unknown[] | null };
     plugins?: Record<string, { raw?: string; data?: PluginDataSnapshot; schema?: Record<string, unknown> }>;
     _saveQueue?: Map<string, Promise<unknown>>;
@@ -1040,21 +1070,24 @@ interface ProviderDelta {
   readonly reorderedIds?: string[];
 }
 
-interface DuplicateRepairChain {
+interface ModelDuplicateRepairChain {
+  readonly sourceArrayRef: unknown;
   readonly hadVerifiedDurable: boolean;
   readonly durableEpoch: number;
   readonly baseSnapshot: LocalModelProviderConfigLike[];
   rootSucceeded: boolean;
-  rootFailed: boolean;
 }
 
-interface PendingDirectReplacement {
-  readonly kind: "upload" | "remove-providers";
-  readonly prev: PendingDirectReplacement | undefined;
-  readonly previousDirectBaseline: LocalModelProviderConfigLike[] | undefined;
-  readonly previousDuplicateChain: DuplicateRepairChain | undefined;
-  status: "pending" | "succeeded" | "failed";
-}
+type PendingDirectOp =
+  | {
+      readonly kind: "direct-providers";
+      readonly submittedProviders: LocalModelProviderConfigLike[];
+      status: "pending" | "succeeded" | "failed";
+    }
+  | {
+      readonly kind: "upload" | "remove-providers";
+      status: "pending" | "succeeded" | "failed";
+    };
 
 interface PluginSettingsController {
   readonly hasObservableSet: boolean;
@@ -1063,11 +1096,10 @@ interface PluginSettingsController {
   pendingWrites: number;
   pendingRoutingWrites: number;
   pendingModelProvidersWrites: number;
-  pendingDirectProvidersWrites: number;
-  lastDirectSubmitId: number;
   writeEpoch: number;
   providersDurableEpoch: number;
   readonly unmanagedPendingSaves: Set<Promise<unknown>>;
+  readonly pendingDirectOps: PendingDirectOp[];
   syncedWithDurable: boolean;
   durabilityUncertain: boolean;
   hasVerifiedDurableSnapshot: boolean;
@@ -1080,10 +1112,7 @@ interface PluginSettingsController {
   lastDurableRaw: string | undefined;
   lastDurableProviders: LocalModelProviderConfigLike[];
   lastModelMemoryProviders: LocalModelProviderConfigLike[];
-  lastDirectSubmittedProviders: LocalModelProviderConfigLike[] | undefined;
-  directDuplicateChain: DuplicateRepairChain | undefined;
-  modelDuplicateChain: DuplicateRepairChain | undefined;
-  pendingDirectReplacement: PendingDirectReplacement | undefined;
+  modelDuplicateChain: ModelDuplicateRepairChain | undefined;
   unverifiedBaselineProviders: LocalModelProviderConfigLike[];
   lastDurableDefaultProvider: string | undefined;
   lastDurableCompleterProvider: string | undefined;
@@ -1408,30 +1437,44 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
   WRAPPED_REMOVE_PROVIDER_MODELS.add(settingsModel);
   const origRemoveProvider = m.removeProvider.bind(settingsModel);
   m.removeProvider = async (id: string): Promise<void> => {
-    const cfg = m._config;
+    const cfgAtStart = m._config;
     const rs = m._settings;
-    if (!cfg || !Array.isArray(cfg.providers) || !rs || typeof rs.set !== "function") {
+    if (!cfgAtStart || !Array.isArray(cfgAtStart.providers) || !rs || typeof rs.set !== "function") {
       return origRemoveProvider(id);
     }
-    const index = cfg.providers.findIndex((p) => p?.id === id);
+    const index = cfgAtStart.providers.findIndex((p) => p?.id === id);
     if (index === -1) return;
-    cfg.providers.splice(index, 1);
+    cfgAtStart.providers.splice(index, 1);
     try {
-      await rs.set("providers", cfg.providers);
+      await rs.set("providers", cfgAtStart.providers);
     } catch {
       // Providers write was rejected (e.g. stale duplicate repair or storage failure):
       // abort ONLY this removal's dependent routing follow-ups while leaving independent
       // user-initiated routing writes untouched.
       return;
     }
-    if (cfg.defaultProvider === id && !cfg.providers.some((p) => p?.id === id)) {
-      cfg.defaultProvider = cfg.providers.length > 0 ? (cfg.providers[0].id ?? "") : "";
+    // Re-read live `_config` after every `await` because upstream `_loadFromSettings()`
+    // replaces `this._config = { ...this._config, ...composite }` on every settings change.
+    const liveAfterProviders = m._config ?? cfgAtStart;
+    const liveProviders = Array.isArray(liveAfterProviders.providers)
+      ? liveAfterProviders.providers
+      : [];
+    if (liveAfterProviders.defaultProvider === id && !liveProviders.some((p) => p?.id === id)) {
+      liveAfterProviders.defaultProvider =
+        liveProviders.length > 0 ? (liveProviders[0].id ?? "") : "";
       try {
-        await rs.set("defaultProvider", cfg.defaultProvider);
+        await rs.set("defaultProvider", liveAfterProviders.defaultProvider);
       } catch {}
     }
-    if (cfg.activeCompleterProvider === id && !cfg.providers.some((p) => p?.id === id)) {
-      cfg.activeCompleterProvider = undefined;
+    const liveAfterDefault = m._config ?? liveAfterProviders;
+    const liveProvidersAfterDefault = Array.isArray(liveAfterDefault.providers)
+      ? liveAfterDefault.providers
+      : [];
+    if (
+      liveAfterDefault.activeCompleterProvider === id &&
+      !liveProvidersAfterDefault.some((p) => p?.id === id)
+    ) {
+      liveAfterDefault.activeCompleterProvider = undefined;
       try {
         if (typeof rs.remove === "function") {
           await rs.remove("activeCompleterProvider");
@@ -1531,6 +1574,16 @@ function ensurePluginSettingsController(
     canReload && registry && typeof registry.reload === "function"
       ? registry.reload.bind(registry)
       : undefined;
+  let activeManagedLoadDepth = 0;
+  const runManagedReload = async (targetPluginId: string): Promise<unknown> => {
+    if (!origReload) return undefined;
+    activeManagedLoadDepth += 1;
+    try {
+      return await origReload(targetPluginId);
+    } finally {
+      activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
+    }
+  };
   const controller: PluginSettingsController = {
     hasObservableSet: wrapRegistry || wrapRaw,
     activeSessions: new Set<ObservedWriteSession>(),
@@ -1538,11 +1591,10 @@ function ensurePluginSettingsController(
     pendingWrites: 0,
     pendingRoutingWrites: 0,
     pendingModelProvidersWrites: 0,
-    pendingDirectProvidersWrites: 0,
-    lastDirectSubmitId: 0,
     writeEpoch: 0,
     providersDurableEpoch: 0,
     unmanagedPendingSaves: new Set<Promise<unknown>>(),
+    pendingDirectOps: [],
     syncedWithDurable: !canReload && !initialRawMismatch,
     durabilityUncertain: initialRawMismatch,
     hasVerifiedDurableSnapshot: !canReload && !initialRawMismatch,
@@ -1557,10 +1609,7 @@ function ensurePluginSettingsController(
     lastDurableRaw: undefined,
     lastDurableProviders: [],
     lastModelMemoryProviders: initialMemoryProviders,
-    lastDirectSubmittedProviders: undefined,
-    directDuplicateChain: undefined,
     modelDuplicateChain: undefined,
-    pendingDirectReplacement: undefined,
     unverifiedBaselineProviders: canReload ? initialMemoryProviders.map(cloneProviderEntry) : [],
     lastDurableDefaultProvider: undefined,
     lastDurableCompleterProvider: undefined,
@@ -1705,6 +1754,7 @@ function ensurePluginSettingsController(
       restoreProvidersInPlace(internalCfg.providers as LocalModelProviderConfigLike[], baseline);
     }
     controller.lastModelMemoryProviders = baseline.map(cloneProviderEntry);
+    controller.modelDuplicateChain = undefined;
   };
 
   /**
@@ -1776,6 +1826,7 @@ function ensurePluginSettingsController(
     if (force || (modelIsOnCurrentComposite && compositeIsNewForMemory)) {
       controller.lastSeenModelCompositeProviders = currentCompositeProviders;
       controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
+      controller.modelDuplicateChain = undefined;
       return true;
     }
 
@@ -1908,6 +1959,7 @@ function ensurePluginSettingsController(
     }
 
     controller.lastModelMemoryProviders = composedDurableProviders.map(cloneProviderEntry);
+    controller.modelDuplicateChain = undefined;
   };
 
   controller.watchUnmanagedPendingSave = (): void => {
@@ -1995,13 +2047,6 @@ function ensurePluginSettingsController(
     // the exact post-load durable baseline.
     syncFromImmutablePluginData(controller.latestSettingsModel, false);
 
-    // Capture synchronously at call time:
-    // 1. Whether any active session already failed for this dependent key (post-failure follow-ups abort).
-    // 2. For `providers` writes, compute the exact intended delta (recursive nested-object patches +
-    //    placement/reordering). Distinguish in-place `AISettingsModel` array writes (diffed against
-    //    `lastModelMemoryProviders`) from independent direct `registry.set("providers", ...)` calls
-    //    (diffed against `lastDirectSubmittedProviders ?? lastDurableProviders` so consecutive direct
-    //    reversions preserve ordering without disturbing `lastModelMemoryProviders`).
     let failedSessionAtCall: ObservedWriteSession | undefined;
     for (const session of controller.activeSessions) {
       if (session.saveFailures.length > 0 && session.dependentKeys.has(key)) {
@@ -2012,31 +2057,36 @@ function ensurePluginSettingsController(
     const isProvidersWrite = key === "providers" && Array.isArray(value);
     const isRoutingWrite = ROUTING_SETTINGS_KEYS.has(key);
     const isDirectReplacement = key === "__upload__" || (key === "providers" && value === undefined);
-    let myReplacement: PendingDirectReplacement | undefined;
-    if (isDirectReplacement) {
-      myReplacement = {
-        kind: key === "__upload__" ? "upload" : "remove-providers",
-        prev: controller.pendingDirectReplacement,
-        previousDirectBaseline: controller.lastDirectSubmittedProviders,
-        previousDuplicateChain: controller.directDuplicateChain,
-        status: "pending",
-      };
-      controller.pendingDirectReplacement = myReplacement;
-      controller.lastDirectSubmittedProviders = undefined;
-      controller.directDuplicateChain = undefined;
-    }
 
     let isModelInPlaceWrite = false;
     let submittedValue = value;
-    let intendedProviderDelta: ProviderDelta | undefined;
+    let submittedProvidersAtCall: LocalModelProviderConfigLike[] | undefined;
+    let modelIntendedDelta: ProviderDelta | undefined;
     let duplicateIdAtCall: string | undefined;
-    let submittedAgainstDuplicateBaseline = false;
-    let myDuplicateChainRoot: DuplicateRepairChain | undefined;
-    let inheritedDuplicateChain: DuplicateRepairChain | undefined;
-    let priorReplacementAtCall: PendingDirectReplacement | undefined;
-    let myDirectSubmitId = 0;
+    let modelSubmittedAgainstDuplicate = false;
+    let myModelDuplicateChainRoot: ModelDuplicateRepairChain | undefined;
+    let inheritedModelDuplicateChain: ModelDuplicateRepairChain | undefined;
+
+    // Direct-path (`direct-providers`, `__upload__`, `remove("providers")`) tracking:
+    // capture ONLY genuinely pending predecessors at call time and resolve the exact baseline
+    // at execution time once every predecessor has settled to `"succeeded"` or `"failed"`.
+    let myDirectOp: PendingDirectOp | undefined;
+    let directPendingPredecessors: PendingDirectOp[] = [];
+    let directDurableSnapshotAtCall: LocalModelProviderConfigLike[] = [];
+    let directHadVerifiedDurableAtCall = controller.hasVerifiedDurableSnapshot;
+    let directDurableEpochAtCall = controller.providersDurableEpoch;
+
+    if (isDirectReplacement) {
+      myDirectOp = {
+        kind: key === "__upload__" ? "upload" : "remove-providers",
+        status: "pending",
+      };
+      controller.pendingDirectOps.push(myDirectOp);
+    }
+
     if (isProvidersWrite) {
       const submittedProviders = (value as LocalModelProviderConfigLike[]).map(cloneProviderEntry);
+      submittedProvidersAtCall = submittedProviders;
       const modelRef = controller.latestSettingsModel as {
         _config?: { providers?: unknown };
         _settings?: { composite?: { providers?: unknown } };
@@ -2047,100 +2097,52 @@ function ensurePluginSettingsController(
       duplicateIdAtCall = findDuplicateProviderId(submittedProviders);
       if (duplicateIdAtCall === undefined) {
         if (isModelInPlaceWrite) {
-          // Preserve an in-flight direct write's baseline while direct provider writes remain
-          // queued so a later direct reversion still diffs against the queued direct intent.
-          if (controller.pendingDirectProvidersWrites === 0) {
-            controller.lastDirectSubmittedProviders = undefined;
-            controller.directDuplicateChain = undefined;
-          }
           const baseAtCall = controller.lastModelMemoryProviders;
           if (findDuplicateProviderId(baseAtCall) === undefined) {
-            intendedProviderDelta = computeProviderDelta(baseAtCall, submittedProviders);
-            if (controller.modelDuplicateChain) {
-              inheritedDuplicateChain = controller.modelDuplicateChain;
+            modelIntendedDelta = computeProviderDelta(baseAtCall, submittedProviders);
+            if (
+              controller.modelDuplicateChain &&
+              controller.modelDuplicateChain.sourceArrayRef === value
+            ) {
+              inheritedModelDuplicateChain = controller.modelDuplicateChain;
             }
           } else {
-            submittedAgainstDuplicateBaseline = true;
-            myDuplicateChainRoot = {
+            modelSubmittedAgainstDuplicate = true;
+            myModelDuplicateChainRoot = {
+              sourceArrayRef: value,
               hadVerifiedDurable: controller.hasVerifiedDurableSnapshot,
               durableEpoch: controller.providersDurableEpoch,
               baseSnapshot: baseAtCall.map(cloneProviderEntry),
               rootSucceeded: false,
-              rootFailed: false,
             };
-            controller.modelDuplicateChain = myDuplicateChainRoot;
+            controller.modelDuplicateChain = myModelDuplicateChainRoot;
           }
           controller.lastModelMemoryProviders = submittedProviders;
         } else {
-          priorReplacementAtCall = controller.pendingDirectReplacement;
-          let preReplacementBaseline: LocalModelProviderConfigLike[] | undefined;
-          let preReplacementDupChain: DuplicateRepairChain | undefined;
-          let walk = priorReplacementAtCall;
-          while (walk) {
-            if (walk.previousDirectBaseline !== undefined || walk.previousDuplicateChain !== undefined) {
-              preReplacementBaseline = walk.previousDirectBaseline;
-              preReplacementDupChain = walk.previousDuplicateChain;
-              break;
-            }
-            walk = walk.prev;
-          }
-          const directBase =
-            controller.lastDirectSubmittedProviders ??
-            preReplacementBaseline ??
-            (controller.hasVerifiedDurableSnapshot
+          directPendingPredecessors = controller.pendingDirectOps.filter(
+            (op) => op.status === "pending",
+          );
+          directDurableSnapshotAtCall = (
+            controller.hasVerifiedDurableSnapshot
               ? controller.lastDurableProviders
-              : controller.lastModelMemoryProviders);
-          const activeDupChain = controller.directDuplicateChain ?? preReplacementDupChain;
-          if (findDuplicateProviderId(directBase) === undefined) {
-            intendedProviderDelta = computeProviderDelta(directBase, submittedProviders);
-            if (activeDupChain) {
-              inheritedDuplicateChain = activeDupChain;
-            }
-          } else {
-            submittedAgainstDuplicateBaseline = true;
-            myDuplicateChainRoot = {
-              hadVerifiedDurable: controller.hasVerifiedDurableSnapshot,
-              durableEpoch: controller.providersDurableEpoch,
-              baseSnapshot: directBase.map(cloneProviderEntry),
-              rootSucceeded: false,
-              rootFailed: false,
-            };
-            controller.directDuplicateChain = myDuplicateChainRoot;
-          }
-          controller.pendingDirectReplacement = undefined;
-          controller.lastDirectSubmittedProviders = submittedProviders;
-          myDirectSubmitId = ++controller.lastDirectSubmitId;
+              : controller.lastModelMemoryProviders
+          ).map(cloneProviderEntry);
+          directHadVerifiedDurableAtCall = controller.hasVerifiedDurableSnapshot;
+          directDurableEpochAtCall = controller.providersDurableEpoch;
+          myDirectOp = {
+            kind: "direct-providers",
+            submittedProviders,
+            status: "pending",
+          };
+          controller.pendingDirectOps.push(myDirectOp);
         }
       }
       submittedValue = submittedProviders;
     }
 
-    const trackDirectProvidersWrite =
-      isProvidersWrite && !isModelInPlaceWrite && duplicateIdAtCall === undefined;
-
-    const clearDirectBaselineIfLatest = (): void => {
-      if (trackDirectProvidersWrite && myDirectSubmitId === controller.lastDirectSubmitId) {
-        controller.lastDirectSubmittedProviders = undefined;
-        controller.directDuplicateChain = undefined;
-      }
-    };
-
-    const markReplacementFailed = (): void => {
-      if (!myReplacement || myReplacement.status !== "pending") return;
-      myReplacement.status = "failed";
-      if (controller.pendingDirectReplacement === myReplacement) {
-        controller.pendingDirectReplacement = myReplacement.prev;
-        if (!controller.pendingDirectReplacement && controller.pendingDirectProvidersWrites > 0) {
-          controller.lastDirectSubmittedProviders = myReplacement.previousDirectBaseline;
-          controller.directDuplicateChain = myReplacement.previousDuplicateChain;
-        }
-      }
-    };
-
     controller.pendingWrites += 1;
     if (isRoutingWrite) controller.pendingRoutingWrites += 1;
     if (isProvidersWrite && isModelInPlaceWrite) controller.pendingModelProvidersWrites += 1;
-    if (trackDirectProvidersWrite) controller.pendingDirectProvidersWrites += 1;
     controller.writeEpoch += 1;
 
     // Reserve FIFO queue slot BEFORE notifying listeners so a synchronous write triggered inside
@@ -2172,7 +2174,6 @@ function ensurePluginSettingsController(
           throw new Error(dupMsg);
         }
         if (failedSessionAtCall && controller.activeSessions.has(failedSessionAtCall)) {
-          clearDirectBaselineIfLatest();
           if (
             controller.hasVerifiedDurableSnapshot &&
             (key === "providers" || key === "defaultProvider" || key === "activeCompleterProvider")
@@ -2210,7 +2211,7 @@ function ensurePluginSettingsController(
           if (canReload && pluginId && origReload) {
             const epochBeforeReload = controller.writeEpoch;
             try {
-              const reloaded = await origReload(pluginId);
+              const reloaded = await runManagedReload(pluginId);
               if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
                 (reloaded as { dispose: () => void }).dispose();
               }
@@ -2227,7 +2228,6 @@ function ensurePluginSettingsController(
             } catch (err) {
               controller.rawContaminated = true;
               controller.durabilityUncertain = true;
-              clearDirectBaselineIfLatest();
               if (controller.hasVerifiedDurableSnapshot) {
                 restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
               } else if (isProvidersWrite && isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
@@ -2242,7 +2242,6 @@ function ensurePluginSettingsController(
             }
           } else {
             controller.durabilityUncertain = true;
-            clearDirectBaselineIfLatest();
             if (controller.hasVerifiedDurableSnapshot) {
               restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
             } else if (isProvidersWrite && isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
@@ -2281,85 +2280,145 @@ function ensurePluginSettingsController(
         }
 
         let effectiveValue = submittedValue;
-        if (isProvidersWrite) {
-          // If an earlier queued duplicate repair in this chain failed/aborted (e.g. an upload
-          // resolved duplicates and rotated credentials before the repair ran), abort any
-          // dependent queued writes built on top of that stale repair!
-          if (inheritedDuplicateChain && !inheritedDuplicateChain.rootSucceeded) {
-            clearDirectBaselineIfLatest();
-            if (controller.hasVerifiedDurableSnapshot) {
-              restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-            } else if (isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
-              restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
-            }
-            const staleChainMsg =
-              "Aborted dependent Jupyternaut providers write built on a rejected duplicate-repair baseline.";
-            recordDependentFailure(key, staleChainMsg);
-            throw new Error(staleChainMsg);
-          }
-
+        if (isProvidersWrite && submittedProvidersAtCall) {
           const durableDuplicateId = findDuplicateProviderId(controller.lastDurableProviders);
-          if (durableDuplicateId !== undefined || submittedAgainstDuplicateBaseline) {
-            // Only allow full-array replacement to repair duplicates when the caller explicitly
-            // submitted against the EXACT same duplicate durable baseline (never allow a stale
-            // pre-conflict write OR a stale duplicate repair after an earlier upload already
-            // resolved/updated durable state to overwrite newer credentials/providers).
-            const root = myDuplicateChainRoot;
-            const matchesCurrentDuplicateBaseline =
-              submittedAgainstDuplicateBaseline &&
-              Boolean(root) &&
-              durableDuplicateId !== undefined &&
-              (root!.hadVerifiedDurable
-                ? controller.providersDurableEpoch === root!.durableEpoch
-                : deepJsonEqual(controller.lastDurableProviders, root!.baseSnapshot) ||
-                  deepJsonEqual(
-                    composeProvidersWithSchemaDefaults(
-                      controller.lastDurableProviders,
-                      controller.latestRawSettings,
-                    ),
-                    root!.baseSnapshot,
-                  ));
-            if (!matchesCurrentDuplicateBaseline) {
-              clearDirectBaselineIfLatest();
+          if (isModelInPlaceWrite) {
+            if (inheritedModelDuplicateChain && !inheritedModelDuplicateChain.rootSucceeded) {
               if (controller.hasVerifiedDurableSnapshot) {
                 restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-              } else if (isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
+              } else if (controller.pendingModelProvidersWrites === 1) {
                 restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
               }
-              const conflictMsg =
-                durableDuplicateId !== undefined
-                  ? `Aborted stale Jupyternaut providers write against duplicate durable provider ID "${durableDuplicateId}".`
-                  : "Aborted stale Jupyternaut duplicate-repair providers write after durable state changed.";
-              recordDependentFailure(key, conflictMsg);
-              throw new Error(conflictMsg);
+              const staleChainMsg =
+                "Aborted dependent Jupyternaut providers write built on a rejected duplicate-repair baseline.";
+              recordDependentFailure(key, staleChainMsg);
+              throw new Error(staleChainMsg);
             }
-          } else {
-            // Check whether an intervening `remove("providers")` actually succeeded (durable is
-            // now empty, so the queued direct `set("providers", submitted)` should write the
-            // submitted list cleanly rather than applying a delta onto `[]`).
-            let latestSucceededReplacement: PendingDirectReplacement | undefined;
-            let walk = priorReplacementAtCall;
-            while (walk) {
-              if (walk.status === "succeeded") {
-                latestSucceededReplacement = walk;
-                break;
+            if (durableDuplicateId !== undefined || modelSubmittedAgainstDuplicate) {
+              const root = myModelDuplicateChainRoot;
+              const matchesCurrentDuplicateBaseline =
+                modelSubmittedAgainstDuplicate &&
+                Boolean(root) &&
+                durableDuplicateId !== undefined &&
+                (root!.hadVerifiedDurable
+                  ? controller.providersDurableEpoch === root!.durableEpoch
+                  : deepJsonEqual(controller.lastDurableProviders, root!.baseSnapshot) ||
+                    deepJsonEqual(
+                      composeProvidersWithSchemaDefaults(
+                        controller.lastDurableProviders,
+                        controller.latestRawSettings,
+                      ),
+                      root!.baseSnapshot,
+                    ));
+              if (!matchesCurrentDuplicateBaseline) {
+                if (controller.hasVerifiedDurableSnapshot) {
+                  restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+                } else if (controller.pendingModelProvidersWrites === 1) {
+                  restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
+                }
+                const conflictMsg =
+                  durableDuplicateId !== undefined
+                    ? `Aborted stale Jupyternaut providers write against duplicate durable provider ID "${durableDuplicateId}".`
+                    : "Aborted stale Jupyternaut duplicate-repair providers write after durable state changed.";
+                recordDependentFailure(key, conflictMsg);
+                throw new Error(conflictMsg);
               }
-              walk = walk.prev;
-            }
-            if (latestSucceededReplacement?.kind === "remove-providers") {
-              effectiveValue = submittedValue;
-            } else if (intendedProviderDelta) {
+            } else if (modelIntendedDelta) {
               try {
                 effectiveValue = applyProviderDelta(
                   controller.lastDurableProviders,
-                  intendedProviderDelta,
+                  modelIntendedDelta,
                 );
               } catch (err) {
-                clearDirectBaselineIfLatest();
                 if (controller.hasVerifiedDurableSnapshot) {
                   restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-                } else if (isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
+                } else if (controller.pendingModelProvidersWrites === 1) {
                   restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
+                }
+                const msg = err instanceof Error ? err.message : String(err);
+                recordDependentFailure(key, msg);
+                throw err;
+              }
+            }
+          } else {
+            // Direct `providers` write: resolve baseline from settled predecessors so:
+            // - Failed uploads/removals preserve prior succeeded direct writes for reversions.
+            // - Succeeded uploads ignore superseded pre-upload direct edits (preserving rotated keys).
+            // - Succeeded `remove("providers")` rebases against `[]` (preserving concurrent in-place adds).
+            // - Dependent repairs after failed duplicate repairs inherit the duplicate baseline and abort.
+            let lastSucceededIdx = -1;
+            let lastFailedDirectIdx = -1;
+            for (let i = directPendingPredecessors.length - 1; i >= 0; i--) {
+              const op = directPendingPredecessors[i];
+              if (lastSucceededIdx === -1 && op.status === "succeeded") {
+                lastSucceededIdx = i;
+              }
+              if (lastFailedDirectIdx === -1 && op.kind === "direct-providers" && op.status === "failed") {
+                lastFailedDirectIdx = i;
+              }
+            }
+            const lastSucceededOp =
+              lastSucceededIdx >= 0 ? directPendingPredecessors[lastSucceededIdx] : undefined;
+            const lastFailedDirectOp =
+              lastFailedDirectIdx >= 0
+                ? (directPendingPredecessors[lastFailedDirectIdx] as Extract<
+                    PendingDirectOp,
+                    { kind: "direct-providers" }
+                  >)
+                : undefined;
+
+            let effectiveBase: LocalModelProviderConfigLike[];
+            if (
+              lastFailedDirectOp &&
+              lastFailedDirectIdx > lastSucceededIdx &&
+              (findDuplicateProviderId(directDurableSnapshotAtCall) === undefined ||
+                lastSucceededOp?.kind === "direct-providers")
+            ) {
+              effectiveBase = lastFailedDirectOp.submittedProviders;
+            } else if (lastSucceededOp?.kind === "direct-providers") {
+              effectiveBase = lastSucceededOp.submittedProviders;
+            } else if (lastSucceededOp?.kind === "remove-providers") {
+              effectiveBase = [];
+            } else {
+              effectiveBase = directDurableSnapshotAtCall;
+            }
+
+            const effectiveBaseHasDuplicates = findDuplicateProviderId(effectiveBase) !== undefined;
+            if (durableDuplicateId !== undefined || effectiveBaseHasDuplicates) {
+              const matchesCurrentDuplicateBaseline =
+                effectiveBaseHasDuplicates &&
+                durableDuplicateId !== undefined &&
+                (directHadVerifiedDurableAtCall
+                  ? controller.providersDurableEpoch === directDurableEpochAtCall
+                  : deepJsonEqual(controller.lastDurableProviders, directDurableSnapshotAtCall) ||
+                    deepJsonEqual(
+                      composeProvidersWithSchemaDefaults(
+                        controller.lastDurableProviders,
+                        controller.latestRawSettings,
+                      ),
+                      directDurableSnapshotAtCall,
+                    ));
+              if (!matchesCurrentDuplicateBaseline) {
+                if (controller.hasVerifiedDurableSnapshot) {
+                  restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+                }
+                const conflictMsg =
+                  durableDuplicateId !== undefined
+                    ? `Aborted stale Jupyternaut providers write against duplicate durable provider ID "${durableDuplicateId}".`
+                    : "Aborted stale Jupyternaut duplicate-repair providers write after durable state changed.";
+                recordDependentFailure(key, conflictMsg);
+                throw new Error(conflictMsg);
+              }
+            } else {
+              const directDelta = computeProviderDelta(effectiveBase, submittedProvidersAtCall);
+              try {
+                effectiveValue = applyProviderDelta(
+                  controller.lastDurableProviders,
+                  directDelta,
+                );
+              } catch (err) {
+                if (controller.hasVerifiedDurableSnapshot) {
+                  restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
                 }
                 const msg = err instanceof Error ? err.message : String(err);
                 recordDependentFailure(key, msg);
@@ -2370,15 +2429,17 @@ function ensurePluginSettingsController(
         }
 
         try {
-          await invoke(effectiveValue);
-          if (myReplacement) {
-            myReplacement.status = "succeeded";
-            if (controller.pendingDirectReplacement === myReplacement) {
-              controller.pendingDirectReplacement = undefined;
-            }
+          activeManagedLoadDepth += 1;
+          try {
+            await invoke(effectiveValue);
+          } finally {
+            activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
           }
-          if (myDuplicateChainRoot) {
-            myDuplicateChainRoot.rootSucceeded = true;
+          if (myDirectOp) {
+            myDirectOp.status = "succeeded";
+          }
+          if (myModelDuplicateChainRoot) {
+            myModelDuplicateChainRoot.rootSucceeded = true;
           }
           if (key === "__upload__") {
             controller.rawContaminated = false;
@@ -2395,8 +2456,9 @@ function ensurePluginSettingsController(
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
           controller.durabilityUncertain = true;
-          clearDirectBaselineIfLatest();
-          markReplacementFailed();
+          if (myDirectOp) {
+            myDirectOp.status = "failed";
+          }
           if (controller.hasVerifiedDurableSnapshot && typeof controller.lastDurableRaw === "string") {
             try {
               writeRawText(controller.lastDurableRaw);
@@ -2419,10 +2481,20 @@ function ensurePluginSettingsController(
           throw err;
         }
       } finally {
-        if (myDuplicateChainRoot && !myDuplicateChainRoot.rootSucceeded) {
-          myDuplicateChainRoot.rootFailed = true;
+        if (myModelDuplicateChainRoot && !myModelDuplicateChainRoot.rootSucceeded) {
+          if (controller.modelDuplicateChain === myModelDuplicateChainRoot) {
+            controller.modelDuplicateChain = undefined;
+          }
         }
-        markReplacementFailed();
+        if (myDirectOp && myDirectOp.status === "pending") {
+          myDirectOp.status = "failed";
+        }
+        if (
+          controller.pendingDirectOps.length > 0 &&
+          controller.pendingDirectOps.every((op) => op.status !== "pending")
+        ) {
+          controller.pendingDirectOps.length = 0;
+        }
         controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
         if (isRoutingWrite) {
           controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
@@ -2434,16 +2506,6 @@ function ensurePluginSettingsController(
           );
           if (controller.pendingModelProvidersWrites === 0) {
             controller.modelDuplicateChain = undefined;
-          }
-        }
-        if (trackDirectProvidersWrite) {
-          controller.pendingDirectProvidersWrites = Math.max(
-            0,
-            controller.pendingDirectProvidersWrites - 1,
-          );
-          if (controller.pendingDirectProvidersWrites === 0) {
-            controller.lastDirectSubmittedProviders = undefined;
-            controller.directDuplicateChain = undefined;
           }
         }
         notifyDurabilityStatusIfChanged();
@@ -2481,6 +2543,61 @@ function ensurePluginSettingsController(
         );
       };
     }
+    if (typeof registry._load === "function") {
+      // Guard against an unmanaged `registry.reload(pluginId)` that started BEFORE our controller
+      // attached and resolves later with a stale pre-activation snapshot: instead of letting it
+      // overwrite `plugins[pluginId]` with an older snapshot, serialize a fresh durable fetch!
+      const origInternalLoad = registry._load.bind(registry);
+      registry._load = async (data: {
+        id?: string;
+        raw?: string;
+        data?: PluginDataSnapshot;
+        schema?: Record<string, unknown>;
+      }) => {
+        const isTargetPlugin = data?.id === pluginId;
+        const isForceTransformOfExisting =
+          isTargetPlugin && data === registry.plugins?.[pluginId];
+        if (
+          isTargetPlugin &&
+          Boolean(registry.plugins?.[pluginId]) &&
+          !isForceTransformOfExisting &&
+          activeManagedLoadDepth === 0 &&
+          controller.unmanagedPendingSaves.size === 0 &&
+          !controller.hasPendingRegistrySave()
+        ) {
+          return controller.enqueue(async () => {
+            activeManagedLoadDepth += 1;
+            try {
+              if (typeof registry.connector?.fetch === "function") {
+                const fresh = await registry.connector.fetch(pluginId);
+                if (fresh === undefined) {
+                  throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
+                }
+                const transformed =
+                  typeof registry._transform === "function"
+                    ? await registry._transform("fetch", fresh)
+                    : fresh;
+                await origInternalLoad(
+                  transformed as {
+                    id?: string;
+                    raw?: string;
+                    data?: PluginDataSnapshot;
+                    schema?: Record<string, unknown>;
+                  },
+                );
+              } else if (origReload) {
+                await origReload(pluginId);
+              } else {
+                await origInternalLoad(data);
+              }
+            } finally {
+              activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
+            }
+          });
+        }
+        return origInternalLoad(data);
+      };
+    }
     if (origReload) {
       // Serialize target-plugin reloads through the controller's FIFO queue so an older paused
       // reload can never fetch a stale snapshot and overwrite a newer activation or remote switch.
@@ -2504,7 +2621,7 @@ function ensurePluginSettingsController(
               }
             }
             const epochBeforeReload = controller.writeEpoch;
-            const res = await origReload(targetPlugin);
+            const res = await runManagedReload(targetPlugin);
             const rs =
               (controller.latestSettingsModel._settings as ObservableRawSettings | null | undefined) ??
               controller.latestRawSettings;
@@ -2572,7 +2689,7 @@ function ensurePluginSettingsController(
           if (canReload && pluginId && origReload) {
             const epochBeforeReload = controller.writeEpoch;
             try {
-              const reloaded = await origReload(pluginId);
+              const reloaded = await runManagedReload(pluginId);
               if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
                 (reloaded as { dispose: () => void }).dispose();
               }
@@ -2671,7 +2788,7 @@ function ensurePluginSettingsController(
       if (canReload && pluginId && origReload) {
         const epochBeforeReload = controller.writeEpoch;
         try {
-          const reloaded = await origReload(pluginId);
+          const reloaded = await runManagedReload(pluginId);
           if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
             (reloaded as { dispose: () => void }).dispose();
           }
