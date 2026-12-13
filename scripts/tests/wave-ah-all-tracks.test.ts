@@ -15569,8 +15569,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
   );
 
   await t.test(
-    "Round 38–46: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, async/non-Promise external save recovery, upload switch consumption, non-emitting verification under managed writes, deferred recovery on all failed reload paths, startup probe user-data check, completer removal clearing, chained recovery, queued switch ownership/rollback, delayed re-entrant recovery cap, pre-bound reload notification timing, confirmed Local pin retention, reassigned Local IDs, awaited unrelated writes, delayed feedback fetches, and adaptive recovery backoff",
-    { timeout: 40_000 },
+    "Round 38–50: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, async/non-Promise external save recovery, upload switch consumption, non-emitting verification under managed writes, deferred recovery on all failed reload paths, startup probe user-data check, completer removal clearing, chained recovery, queued switch ownership/rollback, delayed re-entrant recovery cap, pre-bound reload notification timing, confirmed Local pin retention, reassigned Local IDs, awaited unrelated writes, delayed feedback fetches, adaptive recovery backoff, manager dispatch boundaries, and concurrent reload retry",
+    { timeout: 90_000 },
     async () => {
       const providers = [
         { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
@@ -15652,7 +15652,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           await new Promise((r) => setTimeout(r, 2));
         }
         const preBoundReload = reg.reload.bind(reg);
-        const counters = { chat: 0, comp: 0, localComp: 0 };
+        const counters = { chat: 0, comp: 0, localChat: 0, localComp: 0 };
         const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
           ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
           [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
@@ -15671,6 +15671,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               supportedUrls: {},
               doGenerate: async () => {
                 if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+                else counters.localChat += 1;
                 return {
                   content: [{ type: "text", text: "ok" }],
                   finishReason: "stop",
@@ -15679,6 +15680,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               },
               doStream: async () => {
                 if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+                else counters.localChat += 1;
                 return {
                   stream: new ReadableStream({
                     start(c) {
@@ -18765,11 +18767,20 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await mLocal.generateResponse(`r49a-after-delete-${deletePath}`).catch(() => {});
         assert.equal(fx.counters.chat, 0, `R49-A (${deletePath}): 0 remote chat calls after deleting Local L`);
 
-        // Restoring Local L preserves the pin and resumes Local operation seamlessly.
-        await fx.sm.addProvider!(providers[0]);
-        assert.equal(mLocal._activeProvider, "L", `R49-A (${deletePath}): pin intact after restoring Local L`);
-        await mLocal.generateResponse(`r49a-after-restore-${deletePath}`).catch(() => {});
+        // Restoring exact provider ID "L" via external settings preserves the pin and resumes real Local generation!
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        for (let i = 0; i < 200 && !fx.sm.config?.providers?.some((p) => p.id === "L"); i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(mLocal._activeProvider, "L", `R49-A (${deletePath}): pin intact after restoring exact ID L`);
+        const beforeLocalChat = fx.counters.localChat;
+        await mLocal.generateResponse(`r49a-after-restore-${deletePath}`);
         assert.equal(fx.counters.chat, 0, `R49-A (${deletePath}): 0 remote chat calls after restoring Local L`);
+        assert.ok(
+          fx.counters.localChat > beforeLocalChat,
+          `R49-A (${deletePath}): Local generation succeeded after restoring exact ID L`,
+        );
         fx.dispose();
       }
 
@@ -18929,6 +18940,262 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.ok(
           notifiesAt2200 <= 9,
           `R49-D (${runawayMode}): <= 9 notifications over 2.2 s without quiet-window reset (got ${notifiesAt2200})`,
+        );
+
+        // After > 500 ms of quiet once the runaway stops, a genuine external save MUST wake any sleeping
+        // backoff timer immediately, converge cleanly, and unlock Remote chat + completion (Opus R49 P3-1/P3-2).
+        await new Promise((r) => setTimeout(r, 600));
+        const tAfterQuiet = Date.now();
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: `r49d-after-quiet-${runawayMode}`,
+          }),
+        );
+        for (let i = 0; i < 100; i++) {
+          await fx.mgr.generateResponse(`r49d-unlock-${runawayMode}`).catch(() => {});
+          if (fx.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const convergeMs = Date.now() - tAfterQuiet;
+        assert.equal(fx.counters.chat, 1, `R49-D (${runawayMode}): Remote chat unlocked after quiet period`);
+        assert.ok(
+          convergeMs < 1500,
+          `R49-D (${runawayMode}): woke sleeping backoff timer promptly after quiet period (took ${convergeMs} ms)`,
+        );
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.comp, 1, `R49-D (${runawayMode}): Remote completion unlocked after quiet period`);
+        fx.dispose();
+      }
+
+      // R50-A (Codex R49 P0-1 + Opus R49 P2-1): Reassigning an implicit-Local chat's ID "L" to OpenAI
+      // while defaultProvider is "" OR Remote "R" MUST fail closed at the individual manager's dispatch
+      // boundary (0 remote calls), while explicit `setActiveProvider("L")` still allows user opt-in!
+      for (const fallbackDefault of ["", "R"] as const) {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", `R50-A (def=${fallbackDefault}): setup implicit Local L`);
+
+        const reassignedRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "ReassignedRemote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: fallbackDefault,
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        await fx.reg.connector.save(PLUGIN_ID, reassignedRaw);
+        for (let i = 0; i < 200 && fx.sm.config?.providers?.find((p) => p.id === "L")?.provider !== "openai"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 20));
+
+        await mLocal.generateResponse(`r50a-blocked-${fallbackDefault}`).catch(() => {});
+        assert.equal(
+          fx.counters.chat,
+          0,
+          `R50-A (def=${fallbackDefault}): 0 remote calls when Local L reassigned to OpenAI`,
+        );
+
+        // Explicit user opt-in via setActiveProvider("L") clears implicit-Local block cleanly.
+        await mLocal.setActiveProvider("L");
+        await mLocal.generateResponse(`r50a-explicit-${fallbackDefault}`);
+        assert.equal(
+          fx.counters.chat,
+          1,
+          `R50-A (def=${fallbackDefault}): explicit setActiveProvider("L") allows Remote opt-in`,
+        );
+        fx.dispose();
+      }
+
+      // R50-B (Codex R49 P0-2): Pre-install duplicate IDs ordered [Local, OpenAI] with default "L" and
+      // another Local "B" MUST still track the pre-install manager as Local-bound so resolving duplicate "L"
+      // to OpenAI + switching default to Local "B" clears the pin and generates locally (0 remote calls).
+      {
+        const dupLocalFirstRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "LocalFirst", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "L", name: "OpenAIDup", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const resolvedOpenAiDefaultB = JSON.stringify({
+          providers: [
+            { id: "L", name: "OpenAIOnly", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "B",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: dupLocalFirstRaw, installGuards: false });
+        const preMgr = fx.mgr as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(preMgr._activeProvider, "L", "R50-B setup: pre-install manager pinned to Local-first dup L");
+        await fx.installAllGuards(true);
+
+        await fx.reg.connector.save(PLUGIN_ID, resolvedOpenAiDefaultB);
+        const readPin = () => preMgr._activeProvider;
+        for (
+          let i = 0;
+          i < 250 &&
+          (fx.sm.config?.defaultProvider !== "B" ||
+            fx.sm.config?.providers?.some((p) => p.id === "L" && p.provider === BROWSER_LOCAL_PROVIDER_ID) ||
+            readPin() !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(readPin(), "", "R50-B: pre-install Local-first duplicate pin cleared");
+        assert.equal(preMgr.activeProvider, "B", "R50-B: resolves to Local B");
+        const beforeLocal = fx.counters.localChat;
+        await preMgr.generateResponse("r50b-local-after-dup-resolve");
+        assert.equal(fx.counters.chat, 0, "R50-B: 0 remote chat calls");
+        assert.ok(fx.counters.localChat > beforeLocal, "R50-B: generated locally on B");
+        fx.dispose();
+      }
+
+      // R50-C (Codex R49 P0-3): Pre-install manager explicitly selecting Local "L" while default is Local "B":
+      // removing "L" while retaining "B" MUST NOT clear `_activeProvider` to "" (otherwise a subsequent default
+      // switch to Remote "R" redirects the chat remotely).
+      {
+        const localBDefaultRaw = JSON.stringify({
+          providers: [
+            { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "L", name: "LocalL", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "B",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: localBDefaultRaw, installGuards: false });
+        const preMgr = fx.mgr as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await preMgr.setActiveProvider("L");
+        assert.equal(preMgr._activeProvider, "L", "R50-C setup: pre-install explicit Local L override");
+        await fx.installAllGuards(true);
+
+        // Remove L while retaining Local default B.
+        await (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider("L");
+        assert.equal(preMgr._activeProvider, "L", "R50-C: pin retained on deleted L (not cleared to follow default)");
+
+        // Switch default from Local B -> Remote R.
+        await fx.sm.setActiveProvider!("R");
+        assert.equal(preMgr._activeProvider, "L", "R50-C: pin still L after default switches to Remote R");
+        await preMgr.generateResponse("r50c-must-not-go-remote").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R50-C: 0 remote chat calls");
+        fx.dispose();
+      }
+
+      // R50-D (Codex R49 P1): After 3 or 4 independent external saves advance `recoveryBackoffLevel` into
+      // backoff, pausing the next managed recovery fetch (2nd fetch after read-only shortcut) while a
+      // concurrent pre-bound `registry.reload()` completes MUST NOT strand recovery — inner retry converges
+      // automatically and unlocks chat + completion!
+      for (const priorSaves of [3, 4] as const) {
+        let fetchGateActive = false;
+        let matchingFetchCount = 0;
+        let gatedFetchStarted: ReturnType<typeof createDeferred> | undefined;
+        let gatedFetchRelease: ReturnType<typeof createDeferred> | undefined;
+        const targetPrompt = `r50d-target-${priorSaves}`;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (fetchGateActive && curRaw.includes(targetPrompt)) {
+              matchingFetchCount += 1;
+              // Fetch #1 is the read-only verification shortcut; Fetch #2 is `runManagedReload`'s fetch!
+              if (matchingFetchCount === 2) {
+                gatedFetchStarted?.resolve();
+                await gatedFetchRelease?.promise;
+              }
+            }
+            return curRaw;
+          },
+        });
+
+        for (let k = 1; k <= priorSaves; k++) {
+          await fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r50d-${priorSaves}-save-${k}`,
+            }),
+          );
+          for (
+            let i = 0;
+            i < 120 &&
+            (fx.sm.config as { systemPrompt?: string })?.systemPrompt !== `r50d-${priorSaves}-save-${k}`;
+            i++
+          ) {
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+
+        // Now perform the next independent external save with its managed recovery fetch paused.
+        gatedFetchStarted = createDeferred();
+        gatedFetchRelease = createDeferred();
+        fetchGateActive = true;
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: targetPrompt,
+          }),
+        );
+        await gatedFetchStarted.promise;
+
+        // Complete a concurrent pre-bound `registry.reload()` while the managed recovery fetch is paused!
+        await fx.preBoundReload(PLUGIN_ID);
+        fetchGateActive = false;
+        gatedFetchRelease.resolve();
+
+        // Recovery MUST retry and unlock chat & completion automatically (no manual reload needed).
+        for (let i = 0; i < 150; i++) {
+          await fx.mgr.generateResponse(`r50d-after-concurrent-reload-${priorSaves}`).catch(() => {});
+          if (fx.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(
+          fx.counters.chat,
+          1,
+          `R50-D (prior=${priorSaves}): Remote chat unlocked automatically after concurrent reload`,
+        );
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(
+          fx.counters.comp,
+          1,
+          `R50-D (prior=${priorSaves}): Remote completion unlocked automatically after concurrent reload`,
         );
         fx.dispose();
       }

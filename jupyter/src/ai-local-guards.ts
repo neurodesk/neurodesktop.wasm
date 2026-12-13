@@ -1,6 +1,7 @@
 import {
   BROWSER_LOCAL_PROVIDER_ID,
   isBrowserLocalLanguageModel,
+  isImplicitLocalManagerProvider,
   makeAbortError,
   markExplicitManagerProviderOverride,
   markImplicitLocalManagerProvider,
@@ -268,6 +269,7 @@ export function installZeroEgressAgentManagerGuard(
   const origSetActiveProvider = manager.setActiveProvider;
   const origSetHistory = manager.setHistory;
   const origTextResponse = manager.textResponse;
+  const origCreateModel = manager._createModel;
 
   let turnDepth = 0;
   let activeTurnStartedLocal = false;
@@ -311,6 +313,24 @@ export function installZeroEgressAgentManagerGuard(
       modelProviderMismatch,
       tools: { ...(manager._agentConfig?.tools ?? {}) },
     };
+  };
+
+  const isPinnedLocalReassignedToNonLocal = (
+    mgr: GuardableAgentManager,
+    snap?: AgentBuildSnapshot,
+  ): boolean => {
+    const pin = (mgr as { _activeProvider?: unknown })._activeProvider;
+    if (typeof pin !== "string" || pin.length === 0) return false;
+    if (!isImplicitLocalManagerProvider(mgr, pin)) return false;
+    const cfg = mgr._settingsModel?.getProvider?.(pin);
+    if (cfg !== undefined && cfg !== null) {
+      return cfg.provider !== BROWSER_LOCAL_PROVIDER_ID;
+    }
+    const s = snap ?? captureCurrentSnapshot();
+    return (
+      Boolean(s.providerId && s.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
+      (s.model !== undefined && !s.isLocalModel)
+    );
   };
 
   const isCurrentAgentStrictlyLocal = (): boolean => {
@@ -449,8 +469,11 @@ export function installZeroEgressAgentManagerGuard(
       this: typeof agent,
       args: { messages?: unknown[]; [key: string]: unknown },
     ) {
-      // Never stream through a mismatched model/provider pairing in either direction.
-      if (agentSnapshot.modelProviderMismatch) {
+      // Never stream through a mismatched model/provider pairing or a Local-bound ID reassigned remotely.
+      if (
+        agentSnapshot.modelProviderMismatch ||
+        (!agentSnapshot.isLocalModel && isPinnedLocalReassignedToNonLocal(manager, agentSnapshot))
+      ) {
         throw makeAbortError();
       }
       if (turnDepth > 0 && !activeTurnStartedLocal && agentSnapshot.isLocalModel) {
@@ -689,8 +712,24 @@ export function installZeroEgressAgentManagerGuard(
       if (turnDepth > 0 && activeTurnStartedLocal && provider !== prevProvider) {
         abortLocalTurnForProviderChange();
       }
+      const wasBlockedReassignedLocal = isPinnedLocalReassignedToNonLocal(this);
       markExplicitManagerProviderOverride(this, provider);
-      return origSetActiveProvider.call(this, provider);
+      const res = origSetActiveProvider.call(this, provider);
+      if (wasBlockedReassignedLocal && typeof this.initializeAgent === "function") {
+        return Promise.resolve(res).then(async () => {
+          await this.initializeAgent?.();
+        });
+      }
+      return res;
+    };
+  }
+
+  if (typeof origCreateModel === "function") {
+    manager._createModel = async function guardedCreateModel(this: GuardableAgentManager) {
+      if (isPinnedLocalReassignedToNonLocal(this)) {
+        throw new Error("Blocked remote model creation: Neurodesk Local provider ID was reassigned.");
+      }
+      return await origCreateModel.call(this);
     };
   }
 
@@ -701,7 +740,7 @@ export function installZeroEgressAgentManagerGuard(
       messages: Array<{ role: string; content: unknown }>,
     ): Promise<string> {
       const snap = captureCurrentSnapshot();
-      if (snap.modelProviderMismatch) {
+      if (snap.modelProviderMismatch || isPinnedLocalReassignedToNonLocal(this, snap)) {
         throw makeAbortError();
       }
       // Check BOTH cached `_agentConfig` AND live `activeProvider` (which `_createModel()` actually uses).
@@ -770,6 +809,16 @@ export function installZeroEgressAgentManagerGuard(
       // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
       // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
       const entrySnap = captureCurrentSnapshot();
+      if (isPinnedLocalReassignedToNonLocal(this, entrySnap)) {
+        if (turn) {
+          turn.generationBlocked = true;
+          turn.touchedLocal = true;
+        }
+        localHistoryTainted = true;
+        const reason = "Blocked remote chat dispatch: Neurodesk Local provider ID was reassigned.";
+        this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+        return;
+      }
       if (turn?.startedLocal && (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)) {
         turn.generationBlocked = true;
         turn.touchedLocal = true;
@@ -1560,12 +1609,13 @@ export function installZeroEgressFactoryGuard(
         const matchingProviders = Array.isArray(smCfg?.providers)
           ? smCfg.providers.filter((p) => p?.id === existingProviderId)
           : [];
-        // Prefer the authoritative settingsModel provider mapping when available so a stale
-        // `_agentConfig` (e.g. during an unsettled `setActiveProvider(remote)` call) never
-        // misclassifies an explicit Remote override as Local (Codex R48 P0-2 & P2-1).
+        // Prefer the authoritative settingsModel provider mapping when available (treating duplicate
+        // IDs conservatively with `.some()` since Jupyternaut's `getProvider()` resolves the first
+        // match) so stale `_agentConfig` never misclassifies an unsettled Remote override as Local
+        // while Local-first duplicates stay protected (Codex R48 P0-2/P2-1 & R49 P0-2).
         const isCurrentlyLocal =
           matchingProviders.length > 0
-            ? matchingProviders.every((p) => p?.provider === BROWSER_LOCAL_PROVIDER_ID)
+            ? matchingProviders.some((p) => p?.provider === BROWSER_LOCAL_PROVIDER_ID)
             : manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
         if (isCurrentlyLocal) {
           markImplicitLocalManagerProvider(manager, existingProviderId);

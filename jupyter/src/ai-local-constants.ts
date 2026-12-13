@@ -1219,6 +1219,24 @@ export function markImplicitLocalManagerProvider(
   }
 }
 
+/**
+ * Returns true when `manager` was tracked as Local-bound on `providerId` without an explicit
+ * per-chat override (`setActiveProvider`), so individual dispatch boundaries can fail closed
+ * if `providerId` is later reassigned to a non-Local provider even under an empty/Remote default.
+ */
+export function isImplicitLocalManagerProvider(
+  manager: object | null | undefined,
+  providerId: string | undefined,
+): boolean {
+  if (!manager || typeof manager !== "object" || typeof providerId !== "string" || !providerId) {
+    return false;
+  }
+  return (
+    IMPLICIT_LOCAL_MANAGERS.get(manager) === providerId &&
+    EXPLICIT_MANAGER_OVERRIDES.get(manager) !== providerId
+  );
+}
+
 function registerModelRuntime(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   runtime: LocalAiActivationRuntime | null | undefined,
@@ -2373,6 +2391,8 @@ function ensurePluginSettingsController(
   let recoveryBackoffLevel = 0;
   let lastRecoveryEmitAt = 0;
   let lastExternalSaveStartAt = 0;
+  let recoveryBackoffTimer: ReturnType<typeof setTimeout> | undefined;
+  let recoveryBackoffWake: (() => void) | undefined;
   let inRecoveryReloadDepth = 0;
   let inSyncPluginChangedEmitDepth = 0;
   let recoveryAwaitNotification = false;
@@ -2455,11 +2475,17 @@ function ensurePluginSettingsController(
         // Fail closed while the retry fetch is in flight so remote dispatch cannot slip through.
         setRoutingLocks(true);
         disposeIfPossible(res);
+        const supersededByExternalSave =
+          externalSaveActivityEpoch !== attemptExtEpoch || activeExternalSaveDepth > 0;
         if (
           inRecoveryReloadDepth > 0 &&
           (syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN ||
-            RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)] > 0)
+            (supersededByExternalSave &&
+              RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)] > 0))
         ) {
+          if (supersededByExternalSave && syncFeedbackEmits < MAX_RECOVERY_FEEDBACK_CHAIN) {
+            pendingExternalSaveRecovery = true;
+          }
           break;
         }
       }
@@ -2685,14 +2711,10 @@ function ensurePluginSettingsController(
         const implicitLocalId = IMPLICIT_LOCAL_MANAGERS.get(mgr);
         if (!implicitLocalId || EXPLICIT_MANAGER_OVERRIDES.get(mgr) === implicitLocalId) continue;
         const matches = activeProviders.filter((p) => p?.id === implicitLocalId);
-        if (matches.length === 0) {
-          // Local provider deleted: only clear the pin when the durable default is exclusively
-          // Local; if the default is Remote/empty, keep the pin so the chat fails closed instead
-          // of redirecting remotely (Codex R48 P0-1 & Opus R48 P1-1).
-          if (defaultIsExclusivelyLocal) {
-            clearSingleInheritedManager(mgr, implicitLocalId);
-          }
-        } else if (!matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)) {
+        // Never clear `_activeProvider` when the Local ID is deleted (`matches.length === 0`):
+        // keeping the dangling Local pin fails closed (0 remote calls) even if the default later
+        // changes from another Local provider to Remote (Codex R48 P0-1, R49 P0-3 & Opus R48 P1-1).
+        if (matches.length > 0 && !matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)) {
           if (defaultIsExclusivelyLocal) {
             clearSingleInheritedManager(mgr, implicitLocalId);
           } else {
@@ -2707,7 +2729,10 @@ function ensurePluginSettingsController(
     targetId: string,
     preExistingManagers: WeakSet<object>,
     ownerWriteId?: number,
+    restoredDefault?: string,
   ): void => {
+    const restoredProviders = hasVerified() ? lastDurableProviders : unverifiedBaselineProviders;
+    const restoredIsExclusivelyLocal = isExclusivelyLocalId(restoredDefault, restoredProviders);
     for (const rt of registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
         if (preExistingManagers.has(mgr)) continue;
@@ -2722,6 +2747,10 @@ function ensurePluginSettingsController(
               !other.preExistingManagers.has(mgr),
           )
         ) {
+          continue;
+        }
+        if (IMPLICIT_LOCAL_MANAGERS.get(mgr) === targetId && !restoredIsExclusivelyLocal) {
+          controller.revertedInheritedManagerOverrides.set(mgr, targetId);
           continue;
         }
         clearSingleInheritedManager(mgr, targetId);
@@ -2753,7 +2782,12 @@ function ensurePluginSettingsController(
         }
         continue;
       }
-      clearInheritedManagersForTarget(sw.targetId, sw.preExistingManagers, sw.ownerWriteId);
+      clearInheritedManagersForTarget(
+        sw.targetId,
+        sw.preExistingManagers,
+        sw.ownerWriteId,
+        restoredDefault,
+      );
       pendingSwitches.splice(i, 1);
     }
   };
@@ -2936,7 +2970,26 @@ function ensurePluginSettingsController(
       pendingExternalSaveRecovery = true;
       return;
     }
-    if (externalSaveRecoveryScheduled) return;
+    if (externalSaveRecoveryScheduled) {
+      // If a genuine independent save arrives after a full quiet window while a long backoff
+      // timer (e.g. 5000 ms) is sleeping, wake it immediately so liveness isn't stalled (Opus R49 P3-1).
+      if (
+        !fromSyncFeedback &&
+        recoveryBackoffWake &&
+        lastRecoveryEmitAt > 0 &&
+        lastExternalSaveStartAt - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS
+      ) {
+        recoveryBackoffLevel = 0;
+        if (recoveryBackoffTimer !== undefined) {
+          clearTimeout(recoveryBackoffTimer);
+          recoveryBackoffTimer = undefined;
+        }
+        const wake = recoveryBackoffWake;
+        recoveryBackoffWake = undefined;
+        wake();
+      }
+      return;
+    }
     pendingExternalSaveRecovery = false;
     pendingRecoveryFromSyncOnly = false;
     externalSaveRecoveryScheduled = true;
@@ -2952,12 +3005,24 @@ function ensurePluginSettingsController(
     void (async () => {
       try {
         if (delayMs >= 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          await new Promise<void>((resolve) => {
+            recoveryBackoffWake = resolve;
+            recoveryBackoffTimer = setTimeout(() => {
+              recoveryBackoffTimer = undefined;
+              if (recoveryBackoffWake === resolve) recoveryBackoffWake = undefined;
+              resolve();
+            }, delayMs);
+          });
         }
         while (activeExternalSaves.size > 0 || unmanagedSaves.size > 0) {
           await Promise.allSettled([...activeExternalSaves, ...unmanagedSaves]);
         }
       } finally {
+        if (recoveryBackoffTimer !== undefined) {
+          clearTimeout(recoveryBackoffTimer);
+          recoveryBackoffTimer = undefined;
+        }
+        recoveryBackoffWake = undefined;
         externalSaveRecoveryScheduled = false;
       }
       if (syncedWithDurable) return;
@@ -4089,6 +4154,7 @@ function ensurePluginSettingsController(
         pendingDefaultSwitch.targetId,
         pendingDefaultSwitch.preExistingManagers,
         myWriteId,
+        restoredDefault,
       );
     };
     const restoreMemoryOnFailure = (restoreProvidersIfUnverified: boolean): void => {
