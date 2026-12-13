@@ -1529,11 +1529,45 @@ export function installZeroEgressFactoryGuard(
   };
 
   if (Array.isArray(factory._agentManagers)) {
+    const factorySm = (
+      factory as {
+        _settingsModel?: {
+          config?: {
+            defaultProvider?: string;
+            providers?: ReadonlyArray<{ id?: string; provider?: string }>;
+          };
+        };
+      }
+    )._settingsModel;
     for (const manager of factory._agentManagers) {
       const ok = installZeroEgressAgentManagerGuard(manager, deps);
       if (!ok) {
         unguardedManagerSeen = true;
         continue;
+      }
+      const mgrRec = manager as {
+        _activeProvider?: unknown;
+        _settingsModel?: {
+          config?: {
+            defaultProvider?: string;
+            providers?: ReadonlyArray<{ id?: string; provider?: string }>;
+          };
+        };
+      };
+      const existingProviderId = mgrRec._activeProvider;
+      const smCfg = mgrRec._settingsModel?.config ?? factorySm?.config;
+      const matchesCurrentDefault =
+        !smCfg?.defaultProvider || smCfg.defaultProvider === existingProviderId;
+      if (
+        typeof existingProviderId === "string" &&
+        existingProviderId.length > 0 &&
+        matchesCurrentDefault &&
+        (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID ||
+          smCfg?.providers?.some(
+            (p) => p?.id === existingProviderId && p.provider === BROWSER_LOCAL_PROVIDER_ID,
+          ))
+      ) {
+        markImplicitLocalManagerProvider(manager, existingProviderId);
       }
       if (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
         if (manager._agentConfig.tools) {

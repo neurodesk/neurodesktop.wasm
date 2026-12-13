@@ -1212,6 +1212,7 @@ export function markImplicitLocalManagerProvider(
 ): void {
   if (!manager || typeof manager !== "object") return;
   if (typeof providerId === "string" && providerId.length > 0) {
+    if (EXPLICIT_MANAGER_OVERRIDES.has(manager)) return;
     IMPLICIT_LOCAL_MANAGERS.set(manager, providerId);
   } else {
     IMPLICIT_LOCAL_MANAGERS.delete(manager);
@@ -1574,9 +1575,8 @@ type PendingDirectOp =
 interface PluginSettingsController {
   readonly hasObservableSet: boolean;
   readonly activeSessions: Set<ObservedWriteSession>;
-  queue: Promise<void>;
   readonly pendingWrites: number;
-  pendingRoutingWrites: number;
+  readonly pendingRoutingWrites: number;
   defaultProviderWriteSeq: number;
   completerProviderWriteSeq: number;
   readonly unmanagedPendingSaves: Set<Promise<unknown>>;
@@ -1590,13 +1590,13 @@ interface PluginSettingsController {
   readonly revertedInheritedManagerOverrides: WeakMap<object, string>;
   readonly syncedWithDurable: boolean;
   readonly durabilityUncertain: boolean;
-  hasVerifiedDurableSnapshot: boolean;
+  readonly hasVerifiedDurableSnapshot: boolean;
   readonly dirtyAfterFailure: boolean;
   readonly rawContaminated: boolean;
-  uncertainLocalChatLock: boolean;
-  uncertainLocalCompletionLock: boolean;
-  startupProbePending: boolean;
-  startupProbePromise: Promise<void> | undefined;
+  readonly uncertainLocalChatLock: boolean;
+  readonly uncertainLocalCompletionLock: boolean;
+  readonly startupProbePending: boolean;
+  readonly startupProbePromise: Promise<void> | undefined;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
   readonly lastDurableProviders: LocalModelProviderConfigLike[];
@@ -2373,6 +2373,7 @@ function ensurePluginSettingsController(
   let recoveryBackoffLevel = 0;
   let lastRecoveryEmitAt = 0;
   let inRecoveryReloadDepth = 0;
+  let inSyncPluginChangedEmitDepth = 0;
   let recoveryEmittedPluginChanged = false;
   let recoveryAwaitNotification = false;
   let pendingUnwrappedReloadExtEpoch: number | undefined;
@@ -2499,11 +2500,22 @@ function ensurePluginSettingsController(
   let modelDuplicateChain: ModelDuplicateRepairChain | undefined;
   const lastDurableModelsById = new Map<string, string | undefined>();
   const trackedObjectsById = new Map<string, Set<LocalModelProviderConfigLike>>();
+  const activeSessions = new Set<ObservedWriteSession>();
+  const registeredRuntimes = new Set<LocalAiActivationRuntime>();
+  let queue: Promise<void> = Promise.resolve();
   let pendingWrites = 0;
+  let pendingRoutingWrites = 0;
   let syncedWithDurable = !canReload && !initialRawMismatch;
   let durabilityUncertain = initialUncertain;
+  let hasVerifiedDurableSnapshot = !canReload && !initialRawMismatch;
   let dirtyAfterFailure = initialRawMismatch;
   let rawContaminated = initialRawMismatch;
+  let uncertainLocalChatLock = initialUncertain;
+  let uncertainLocalCompletionLock = initialUncertain;
+  let startupProbePending = false;
+  let startupProbePromise: Promise<void> | undefined;
+  let latestSettingsModel = settingsModel;
+  let latestRawSettings = rawSettings;
   let lastDurableProviders: LocalModelProviderConfigLike[] = [];
   let unverifiedBaselineProviders: LocalModelProviderConfigLike[] = canReload
     ? initialMemoryProviders.map(cloneProviderEntry)
@@ -2526,30 +2538,33 @@ function ensurePluginSettingsController(
   let lastDurableDefaultProvider: string | undefined;
   let lastDurableCompleterProvider: string | undefined;
   let lastDurableUseSameForCompleter: boolean | undefined;
+  const hasPendingRegistrySave = (): boolean => Boolean(pluginId && registry?._saveQueue?.get(pluginId));
+  let watchUnmanagedPendingSave = (): void => {};
   const controller: PluginSettingsController = {
     hasObservableSet: wrapRegistry || wrapRaw,
-    activeSessions: new Set<ObservedWriteSession>(),
-    queue: Promise.resolve(),
+    activeSessions,
     get pendingWrites() { return pendingWrites; },
-    pendingRoutingWrites: 0,
+    get pendingRoutingWrites() { return pendingRoutingWrites; },
     defaultProviderWriteSeq: 0,
     completerProviderWriteSeq: 0,
     unmanagedPendingSaves: new Set<Promise<unknown>>(),
     knownLocalProviderIds: initialKnownLocalIds,
-    registeredRuntimes: new Set<LocalAiActivationRuntime>(),
+    registeredRuntimes,
     pendingDefaultSwitches: [],
     revertedInheritedManagerOverrides: new WeakMap<object, string>(),
     get syncedWithDurable() { return syncedWithDurable; },
     get durabilityUncertain() { return durabilityUncertain; },
-    hasVerifiedDurableSnapshot: !canReload && !initialRawMismatch,
+    get hasVerifiedDurableSnapshot() { return hasVerifiedDurableSnapshot; },
     get dirtyAfterFailure() { return dirtyAfterFailure; },
     get rawContaminated() { return rawContaminated; },
-    uncertainLocalChatLock: initialUncertain,
-    uncertainLocalCompletionLock: initialUncertain,
-    startupProbePending: false,
-    startupProbePromise: undefined,
-    latestSettingsModel: settingsModel,
-    latestRawSettings: rawSettings,
+    get uncertainLocalChatLock() { return uncertainLocalChatLock; },
+    get uncertainLocalCompletionLock() { return uncertainLocalCompletionLock; },
+    get startupProbePending() { return startupProbePending; },
+    get startupProbePromise() { return startupProbePromise; },
+    get latestSettingsModel() { return latestSettingsModel; },
+    set latestSettingsModel(v) { latestSettingsModel = v; },
+    get latestRawSettings() { return latestRawSettings; },
+    set latestRawSettings(v) { latestRawSettings = v; },
     get lastDurableProviders() { return lastDurableProviders; },
     get unverifiedBaselineProviders() { return unverifiedBaselineProviders; },
     get unverifiedBaselineDefaultProvider() { return unverifiedBaselineDefaultProvider; },
@@ -2560,19 +2575,19 @@ function ensurePluginSettingsController(
     get lastDurableUseSameForCompleter() { return lastDurableUseSameForCompleter; },
     syncFromImmutablePluginData: () => false,
     enqueue<T>(fn: () => Promise<T>): Promise<T> {
-      const next = controller.queue.catch(() => {}).then(fn);
-      controller.queue = next.then(
+      const next = queue.catch(() => {}).then(fn);
+      queue = next.then(
         () => undefined,
         () => undefined,
       );
       return next;
     },
-    hasPendingRegistrySave: () => Boolean(pluginId && registry?._saveQueue?.get(pluginId)),
+    hasPendingRegistrySave,
     hasPendingWrites: () =>
       pendingWrites > 0 ||
       controller.unmanagedPendingSaves.size > 0 ||
-      Boolean(pluginId && registry?._saveQueue?.get(pluginId)),
-    watchUnmanagedPendingSave: () => {},
+      hasPendingRegistrySave(),
+    watchUnmanagedPendingSave: () => watchUnmanagedPendingSave(),
     quiesceAndCheckpoint: async () => {},
     drainQueuedWrites: async () => {},
     rollback: async () => {},
@@ -2581,15 +2596,15 @@ function ensurePluginSettingsController(
   const unmanagedSaves = controller.unmanagedPendingSaves;
   const knownLocalIds = controller.knownLocalProviderIds;
   const pendingSwitches = controller.pendingDefaultSwitches;
-  const getModel = () => controller.latestSettingsModel;
-  const hasVerified = () => controller.hasVerifiedDurableSnapshot;
+  const getModel = () => latestSettingsModel;
+  const hasVerified = () => hasVerifiedDurableSnapshot;
 
   const snapshotLiveManagers = (
     excludeTargetId?: string,
     excludeImplicitLocalTargetId?: string,
   ): WeakSet<object> => {
     const pre = new WeakSet<object>();
-    for (const rt of controller.registeredRuntimes) {
+    for (const rt of registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
         if (
           excludeTargetId !== undefined &&
@@ -2610,12 +2625,64 @@ function ensurePluginSettingsController(
     return pre;
   };
 
+  const clearSingleInheritedManager = (mgr: object, targetId: string): void => {
+    if (EXPLICIT_MANAGER_OVERRIDES.get(mgr) === targetId) return;
+    const m = mgr as { _activeProvider?: string };
+    if ("_activeProvider" in m && m._activeProvider === targetId) {
+      let cleared = false;
+      try {
+        m._activeProvider = "";
+        cleared = m._activeProvider === "";
+      } catch {
+        cleared = false;
+      }
+      if (cleared) {
+        IMPLICIT_LOCAL_MANAGERS.delete(mgr);
+        const emitChanged = () => {
+          const apChanged = (m as { _activeProviderChanged?: { emit?: (v: string) => void } })
+            ._activeProviderChanged;
+          if (typeof apChanged?.emit === "function") {
+            try {
+              apChanged.emit((m as { activeProvider?: string }).activeProvider ?? "");
+            } catch {}
+          }
+        };
+        const initFn = (m as { initializeAgent?: () => Promise<unknown> }).initializeAgent;
+        if (typeof initFn === "function") {
+          try {
+            void Promise.resolve(initFn.call(m)).then(emitChanged, () => {});
+          } catch {}
+        } else {
+          emitChanged();
+        }
+      } else {
+        controller.revertedInheritedManagerOverrides.set(mgr, targetId);
+      }
+    }
+  };
+
+  const reconcileReassignedImplicitLocalManagers = (
+    activeProviders: ReadonlyArray<LocalModelProviderConfigLike> | undefined,
+  ): void => {
+    if (!Array.isArray(activeProviders)) return;
+    for (const rt of registeredRuntimes) {
+      for (const mgr of rt.getLiveManagers?.() ?? []) {
+        const implicitLocalId = IMPLICIT_LOCAL_MANAGERS.get(mgr);
+        if (!implicitLocalId || EXPLICIT_MANAGER_OVERRIDES.get(mgr) === implicitLocalId) continue;
+        const matches = activeProviders.filter((p) => p?.id === implicitLocalId);
+        if (matches.length === 0 || !matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)) {
+          clearSingleInheritedManager(mgr, implicitLocalId);
+        }
+      }
+    }
+  };
+
   const clearInheritedManagersForTarget = (
     targetId: string,
     preExistingManagers: WeakSet<object>,
     ownerWriteId?: number,
   ): void => {
-    for (const rt of controller.registeredRuntimes) {
+    for (const rt of registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
         if (preExistingManagers.has(mgr)) continue;
         if (EXPLICIT_MANAGER_OVERRIDES.get(mgr) === targetId) continue;
@@ -2631,38 +2698,7 @@ function ensurePluginSettingsController(
         ) {
           continue;
         }
-        const m = mgr as { _activeProvider?: string };
-        if ("_activeProvider" in m && m._activeProvider === targetId) {
-          let cleared = false;
-          try {
-            m._activeProvider = "";
-            cleared = m._activeProvider === "";
-          } catch {
-            cleared = false;
-          }
-          if (cleared) {
-            IMPLICIT_LOCAL_MANAGERS.delete(mgr);
-            const emitChanged = () => {
-              const apChanged = (m as { _activeProviderChanged?: { emit?: (v: string) => void } })
-                ._activeProviderChanged;
-              if (typeof apChanged?.emit === "function") {
-                try {
-                  apChanged.emit((m as { activeProvider?: string }).activeProvider ?? "");
-                } catch {}
-              }
-            };
-            const initFn = (m as { initializeAgent?: () => Promise<unknown> }).initializeAgent;
-            if (typeof initFn === "function") {
-              try {
-                void Promise.resolve(initFn.call(m)).then(emitChanged, () => {});
-              } catch {}
-            } else {
-              emitChanged();
-            }
-          } else {
-            controller.revertedInheritedManagerOverrides.set(mgr, targetId);
-          }
-        }
+        clearSingleInheritedManager(mgr, targetId);
       }
     }
   };
@@ -2707,7 +2743,7 @@ function ensurePluginSettingsController(
     (canStartupProbe ||
       (unverifiedBaselineDefaultProvider !== undefined &&
         initialDefault !== unverifiedBaselineDefaultProvider) ||
-      ((controller.hasPendingRegistrySave() || initialRawMismatch) &&
+      ((hasPendingRegistrySave() || initialRawMismatch) &&
         knownLocalIds.size > 0 &&
         !isLocalIdInProviders(
           initialDefault,
@@ -2722,13 +2758,13 @@ function ensurePluginSettingsController(
   }
 
   const setRoutingLocks = (locked: boolean): void => {
-    controller.uncertainLocalChatLock = locked;
-    controller.uncertainLocalCompletionLock = locked;
+    uncertainLocalChatLock = locked;
+    uncertainLocalCompletionLock = locked;
   };
   const hasNoPendingSaves = (): boolean =>
     activeExternalSaveDepth === 0 &&
     unmanagedSaves.size === 0 &&
-    !controller.hasPendingRegistrySave();
+    !hasPendingRegistrySave();
   const shouldMarkReloadFailureDirty = (seq: number): boolean =>
     seq === 0 || lastCleanVerificationSeq <= seq;
   const isReloadCleanForPromotion = (): boolean =>
@@ -2826,7 +2862,7 @@ function ensurePluginSettingsController(
       if (
         syncedWithDurable &&
         externalSaveActivityEpoch === expectedExt &&
-        !hasRawRoutingMismatch(controller.latestRawSettings) &&
+        !hasRawRoutingMismatch(latestRawSettings) &&
         latestProbeFetchSeq <= lastCommittedFetchSeq
       ) {
         reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
@@ -2844,7 +2880,6 @@ function ensurePluginSettingsController(
       !pendingExternalSaveRecovery ||
       pendingWrites > 0 ||
       activeManagedLoadDepth > 0 ||
-      (pendingRecoveryFromSyncOnly && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) ||
       (deferMacrotask && externalSaveActivityEpoch === lastAttemptedRecoveryExtEpoch)
     ) {
       return;
@@ -2858,7 +2893,13 @@ function ensurePluginSettingsController(
     fromSyncFeedback = false,
   ): void => {
     if (!canReload || !pluginId || !origReload) return;
-    if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
+    if (
+      fromSyncFeedback &&
+      syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN &&
+      typeof origConnectorFetchBound !== "function"
+    ) {
+      return;
+    }
     if (pendingWrites > 0 || activeManagedLoadDepth > 0) {
       if (!pendingExternalSaveRecovery) {
         pendingRecoveryFromSyncOnly = fromSyncFeedback;
@@ -2876,7 +2917,9 @@ function ensurePluginSettingsController(
       recoveryBackoffLevel = 0;
     }
     const backoffMs =
-      RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)];
+      fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN
+        ? 0
+        : RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)];
     const delayMs = backoffMs > 0 ? backoffMs : deferMacrotask ? 0 : -1;
     void (async () => {
       try {
@@ -2902,11 +2945,10 @@ function ensurePluginSettingsController(
           pendingRecoveryFromSyncOnly = false;
           return;
         }
-        if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
         lastAttemptedRecoveryExtEpoch = externalSaveActivityEpoch;
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
-        // Requires full parsed `plugin.data.user` equivalence + zero pending saves/unmanaged changes (Codex R39 P0-1, P2-1).
+        // Permitted even after reaching the emitting cap so unchanged echoes still unlock Remote (Codex R47 P1-2).
         if (typeof origConnectorFetchBound === "function") {
           const attemptExt = externalSaveActivityEpoch;
           const attemptSave = storageSaveCommitEpoch;
@@ -2962,6 +3004,10 @@ function ensurePluginSettingsController(
             // Fall through to managed reload below.
           }
         }
+        if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) {
+          notifyDurabilityStatusIfChanged();
+          return;
+        }
         const epochBefore = writeEpoch;
         recoveryEmittedPluginChanged = false;
         recoveryAwaitNotification = false;
@@ -2987,7 +3033,7 @@ function ensurePluginSettingsController(
   };
   const getLatestRawSettings = (): ObservableRawSettings | null | undefined =>
     (getModel()._settings as ObservableRawSettings | null | undefined) ??
-    controller.latestRawSettings;
+    latestRawSettings;
   const disposeIfPossible = (x: unknown): void => {
     if (x && typeof (x as { dispose?: unknown }).dispose === "function") {
       (x as { dispose: () => void }).dispose();
@@ -2995,13 +3041,13 @@ function ensurePluginSettingsController(
   };
 
   const isDurabilityUncertainNow = (): boolean =>
-    controller.pendingRoutingWrites > 0 ||
+    pendingRoutingWrites > 0 ||
     activeExternalSaveDepth > 0 ||
     unmanagedSaves.size > 0 ||
     durabilityUncertain ||
     dirtyAfterFailure ||
     rawContaminated ||
-    (pendingWrites === 0 && controller.hasPendingRegistrySave());
+    (pendingWrites === 0 && hasPendingRegistrySave());
 
   const isLocalActiveNow = (): boolean =>
     !isDurabilityUncertainNow() &&
@@ -3033,13 +3079,13 @@ function ensurePluginSettingsController(
           unmanagedSaves.add(pendingReg);
         }
         if (unmanagedSaves.size === 0) break;
-        if (hasRawRoutingMismatch(controller.latestRawSettings)) {
+        if (hasRawRoutingMismatch(latestRawSettings)) {
           hadRoutingMismatch = true;
         }
         const snapshot = [...unmanagedSaves];
         for (const p of snapshot) {
           seen.add(p);
-          if (hasRawRoutingMismatch(controller.latestRawSettings) || unmanagedSawRoutingSave) {
+          if (hasRawRoutingMismatch(latestRawSettings) || unmanagedSawRoutingSave) {
             hadRoutingMismatch = true;
           }
           try {
@@ -3056,7 +3102,7 @@ function ensurePluginSettingsController(
     } finally {
       drainingUnmanagedSaves = false;
     }
-    if (hasRawRoutingMismatch(controller.latestRawSettings) || unmanagedSawRoutingSave) {
+    if (hasRawRoutingMismatch(latestRawSettings) || unmanagedSawRoutingSave) {
       hadRoutingMismatch = true;
     }
     unmanagedSawRoutingSave = false;
@@ -3064,7 +3110,7 @@ function ensurePluginSettingsController(
   };
 
   const readRawText = (): string | undefined => {
-    const rs = controller.latestRawSettings;
+    const rs = latestRawSettings;
     if (typeof rs?.plugin?.raw === "string") return rs.plugin.raw;
     if (pluginId && typeof registry?.plugins?.[pluginId]?.raw === "string") {
       return registry.plugins[pluginId].raw;
@@ -3073,7 +3119,7 @@ function ensurePluginSettingsController(
   };
 
   const writeRawText = (raw: string): void => {
-    const rs = controller.latestRawSettings;
+    const rs = latestRawSettings;
     if (rs?.plugin && typeof rs.plugin === "object") {
       rs.plugin.raw = raw;
     }
@@ -3115,7 +3161,7 @@ function ensurePluginSettingsController(
   };
 
   const recordDependentFailure = (key: string, message: string): void => {
-    for (const session of controller.activeSessions) {
+    for (const session of activeSessions) {
       if (session.dependentKeys.has(key)) {
         session.saveFailures.push({ key, message });
       }
@@ -3134,8 +3180,8 @@ function ensurePluginSettingsController(
     }
     startupProbeFetchSeq = 0;
     const prevResolve = startupProbeResolve;
-    controller.startupProbePending = false;
-    controller.startupProbePromise = undefined;
+    startupProbePending = false;
+    startupProbePromise = undefined;
     startupProbeResolve = undefined;
     if (prevResolve) {
       if (chain) {
@@ -3255,7 +3301,7 @@ function ensurePluginSettingsController(
     overrideData?: PluginDataSnapshot,
     clearMatchingSwitches = false,
   ): boolean => {
-    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? latestRawSettings;
     const currentData = overrideData ?? readPluginData(rs);
     if (!currentData) return false;
 
@@ -3275,7 +3321,7 @@ function ensurePluginSettingsController(
       const hadVerifiedBefore = hasVerified();
       const prevDurableProviders = lastDurableProviders;
       lastSeenPluginData = currentData;
-      controller.hasVerifiedDurableSnapshot = true;
+      hasVerifiedDurableSnapshot = true;
       // Only clear uncertain local locks when NO unmanaged save is still outstanding and
       // `plugin.raw` has no remaining routing mismatch (prevents an older pre-install reload
       // from releasing an in-flight unmanaged Local save's locks prematurely).
@@ -3310,6 +3356,7 @@ function ensurePluginSettingsController(
       lastDurableProviders = nextDurableProviders;
       lastDurableDefaultProvider =
         typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
+      reconcileReassignedImplicitLocalManagers(nextDurableProviders);
       lastDurableCompleterProvider =
         typeof durableSource?.activeCompleterProvider === "string"
           ? durableSource.activeCompleterProvider
@@ -3390,9 +3437,9 @@ function ensurePluginSettingsController(
     model: LocalModelSettingsModelLike,
     updatedKey?: string,
   ): void => {
-    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? latestRawSettings;
     const hadVerifiedBefore = hasVerified();
-    controller.hasVerifiedDurableSnapshot = true;
+    hasVerifiedDurableSnapshot = true;
     setRoutingLocks(false);
     unverifiedBaselineProviders = [];
     unverifiedBaselineDefaultProvider = undefined;
@@ -3416,6 +3463,7 @@ function ensurePluginSettingsController(
         providersDurableEpoch += 1;
       }
       lastDurableProviders = nextDurableProviders;
+      reconcileReassignedImplicitLocalManagers(nextDurableProviders);
       lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
       populateUniqueDurableModels(lastDurableProviders);
       // Prune historical provider object references on every full/providers durable snapshot
@@ -3451,7 +3499,7 @@ function ensurePluginSettingsController(
     updatedKey?: string,
     forceImmutable = false,
   ): void => {
-    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? latestRawSettings;
     if (readPluginData(rs)) {
       syncFromImmutablePluginData(model, forceImmutable);
       return;
@@ -3545,8 +3593,8 @@ function ensurePluginSettingsController(
         waiterPromise.then(prevResolve, prevResolve);
       }
       startupProbeFetchSeq = myFetchSeq;
-      controller.startupProbePending = !hasRawRoutingMismatch(controller.latestRawSettings);
-      controller.startupProbePromise = waiterPromise;
+      startupProbePending = !hasRawRoutingMismatch(latestRawSettings);
+      startupProbePromise = waiterPromise;
       startupProbeResolve = resolveWaiter;
     }
     const isProbeContextStillValid = (): boolean =>
@@ -3662,11 +3710,11 @@ function ensurePluginSettingsController(
           }
           if (routingMatchesRaw) {
             if (canReleaseRoutingLocks) {
-              controller.uncertainLocalChatLock = durChatIsLocal;
-              controller.uncertainLocalCompletionLock = durCompBlocked;
+              uncertainLocalChatLock = durChatIsLocal;
+              uncertainLocalCompletionLock = durCompBlocked;
             } else {
-              if (durChatIsLocal) controller.uncertainLocalChatLock = true;
-              if (durCompBlocked) controller.uncertainLocalCompletionLock = true;
+              if (durChatIsLocal) uncertainLocalChatLock = true;
+              if (durCompBlocked) uncertainLocalCompletionLock = true;
             }
           } else {
             setRoutingLocks(true);
@@ -3681,25 +3729,25 @@ function ensurePluginSettingsController(
         },
       )
       .finally(() => {
-        if (opts.isStartup && waiterPromise && controller.startupProbePromise === waiterPromise) {
-          controller.startupProbePending = false;
-          controller.startupProbePromise = undefined;
+        if (opts.isStartup && waiterPromise && startupProbePromise === waiterPromise) {
+          startupProbePending = false;
+          startupProbePromise = undefined;
           startupProbeResolve = undefined;
           resolveWaiter?.();
         }
       });
   };
 
-  controller.watchUnmanagedPendingSave = (): void => {
+  watchUnmanagedPendingSave = (): void => {
     if (!pluginId || !registry?._saveQueue || pendingWrites > 0) return;
     const pendingReg = registry._saveQueue.get(pluginId);
     if (!pendingReg || WATCHED_SAVE_QUEUE_PROMISES.has(pendingReg)) return;
     clearStartupProbe();
     WATCHED_SAVE_QUEUE_PROMISES.add(pendingReg);
     unmanagedSaves.add(pendingReg);
-    const pluginDataBeforeSettle = readPluginData(controller.latestRawSettings);
+    const pluginDataBeforeSettle = readPluginData(latestRawSettings);
     const rawBeforeSettle = readRawText();
-    const hadRawMismatchAtWatch = hasRawRoutingMismatch(controller.latestRawSettings);
+    const hadRawMismatchAtWatch = hasRawRoutingMismatch(latestRawSettings);
     const replaceEpochAtWatch = storagePluginReplaceEpoch;
     const extEpochAtWatch = externalSaveActivityEpoch;
     // Treat EVERY unobserved pending save as potentially routing-sensitive (an earlier upload
@@ -3712,7 +3760,7 @@ function ensurePluginSettingsController(
         unmanagedSettlementEpoch += 1;
         queueMicrotask(() => {
           unmanagedSaves.delete(pendingReg);
-          controller.watchUnmanagedPendingSave();
+          watchUnmanagedPendingSave();
           const rs =
             getLatestRawSettings();
           const currentData = readPluginData(rs);
@@ -3781,7 +3829,7 @@ function ensurePluginSettingsController(
       () => {
         unmanagedSettlementEpoch += 1;
         unmanagedSaves.delete(pendingReg);
-        controller.watchUnmanagedPendingSave();
+        watchUnmanagedPendingSave();
         const rs = getLatestRawSettings();
         const sawRouting = unmanagedSawRoutingSave || hasRawRoutingMismatch(rs);
         markFailureDirty(true);
@@ -3807,6 +3855,19 @@ function ensurePluginSettingsController(
   // `registry.reload(id)` or a successful `_save` clears durability uncertainty.
   if (wrapRegistry && pluginId && typeof registry?.pluginChanged?.connect === "function") {
     try {
+      const pluginChangedSignal = registry.pluginChanged as { emit?: (id: string) => void };
+      if (typeof pluginChangedSignal.emit === "function") {
+        const origEmit = pluginChangedSignal.emit.bind(pluginChangedSignal);
+        pluginChangedSignal.emit = (emittedId: string) => {
+          if (emittedId !== pluginId) return origEmit(emittedId);
+          inSyncPluginChangedEmitDepth += 1;
+          try {
+            return origEmit(emittedId);
+          } finally {
+            inSyncPluginChangedEmitDepth = Math.max(0, inSyncPluginChangedEmitDepth - 1);
+          }
+        };
+      }
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
         if (inRecoveryReloadDepth > 0) {
@@ -3820,7 +3881,7 @@ function ensurePluginSettingsController(
           const ext = pendingUnwrappedReloadExtEpoch;
           pendingUnwrappedReloadExtEpoch = undefined;
           // Defer matching Remote switch disposal by one macrotask after writes settle so
-          // microtask/awaited-write listeners in `pluginChanged`/`stateChanged` complete first.
+          // microtask/awaited-write listeners complete first (timer/network/IDB gaps fall outside).
           scheduleUnownedSwitchCleanup(ext);
         }
         notifyDurabilityStatusIfChanged();
@@ -3844,7 +3905,7 @@ function ensurePluginSettingsController(
 
     // Capture any pre-existing unmanaged `_saveQueue` promise BEFORE incrementing `pendingWrites`
     // so readiness stays fail-closed and this write drains it before preflight reload or save.
-    controller.watchUnmanagedPendingSave();
+    watchUnmanagedPendingSave();
 
     // Sync from any newly loaded immutable `plugin.data.user` BEFORE computing deltas so edits
     // triggered inside `stateChanged` listeners (which fire before our `pluginChanged` slot) use
@@ -3852,7 +3913,7 @@ function ensurePluginSettingsController(
     syncFromImmutablePluginData(getModel(), false);
 
     let failedSessionAtCall: ObservedWriteSession | undefined;
-    for (const session of controller.activeSessions) {
+    for (const session of activeSessions) {
       if (session.saveFailures.length > 0 && session.dependentKeys.has(key)) {
         failedSessionAtCall = session;
         break;
@@ -3954,7 +4015,7 @@ function ensurePluginSettingsController(
     pendingWriteIds.add(myWriteId);
     pendingWrites += 1;
     clearStartupProbe();
-    if (isRoutingWrite) controller.pendingRoutingWrites += 1;
+    if (isRoutingWrite) pendingRoutingWrites += 1;
     if (key === "defaultProvider" || key === "__upload__") {
       controller.defaultProviderWriteSeq += 1;
     }
@@ -4037,7 +4098,7 @@ function ensurePluginSettingsController(
           recordDependentFailure(key, dupMsg);
           throw new Error(dupMsg);
         }
-        if (failedSessionAtCall && controller.activeSessions.has(failedSessionAtCall)) {
+        if (failedSessionAtCall && activeSessions.has(failedSessionAtCall)) {
           if (key === "providers" || key === "defaultProvider" || key === "activeCompleterProvider") {
             restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
           }
@@ -4053,7 +4114,7 @@ function ensurePluginSettingsController(
           hasVerified() &&
           !lastDurableProviders.some((p) => p?.id === submittedValue)
         ) {
-          for (const session of controller.activeSessions) {
+          for (const session of activeSessions) {
             if (session.saveFailures.some((f) => f.key === "providers")) {
               restoreMemoryOnFailure(false);
               throw new Error(
@@ -4119,7 +4180,7 @@ function ensurePluginSettingsController(
           submittedValue.length > 0 &&
           hasVerified()
         ) {
-          for (const session of controller.activeSessions) {
+          for (const session of activeSessions) {
             const prefix = session.blockNonLocalDefaultForPrefix;
             if (prefix && submittedValue.startsWith(prefix)) {
               const durableTarget = findUniqueProviderById(
@@ -4159,7 +4220,7 @@ function ensurePluginSettingsController(
                     deepJsonEqual(
                       composeProvidersWithSchemaDefaults(
                         lastDurableProviders,
-                        controller.latestRawSettings,
+                        latestRawSettings,
                       ),
                       root!.baseSnapshot,
                     ));
@@ -4249,7 +4310,7 @@ function ensurePluginSettingsController(
                     deepJsonEqual(
                       composeProvidersWithSchemaDefaults(
                         lastDurableProviders,
-                        controller.latestRawSettings,
+                        latestRawSettings,
                       ),
                       directDurableSnapshotAtCall,
                     ));
@@ -4380,16 +4441,16 @@ function ensurePluginSettingsController(
           }
           if (key === "defaultProvider") {
             if (idMayBeLocal(effectiveValue)) {
-              controller.uncertainLocalChatLock = true;
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalChatLock = true;
+              uncertainLocalCompletionLock = true;
             } else if (anyUseSameTrue && isMissingOrLocalCompleterTarget(effectiveValue)) {
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalCompletionLock = true;
             }
             return;
           }
           if (key === "activeCompleterProvider") {
             if (isMissingOrLocalCompleterTarget(effectiveValue)) {
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalCompletionLock = true;
             }
             return;
           }
@@ -4402,7 +4463,7 @@ function ensurePluginSettingsController(
                   : unverifiedBaselineCompleterProvider,
               ];
               if (completerCandidates.some((cid) => isMissingOrLocalCompleterTarget(cid))) {
-                controller.uncertainLocalCompletionLock = true;
+                uncertainLocalCompletionLock = true;
               }
             } else {
               const defaultCandidates: Array<string | undefined> = [
@@ -4412,14 +4473,14 @@ function ensurePluginSettingsController(
                   : unverifiedBaselineDefaultProvider,
               ];
               if (defaultCandidates.some((did) => isMissingOrLocalCompleterTarget(did))) {
-                controller.uncertainLocalCompletionLock = true;
+                uncertainLocalCompletionLock = true;
               }
             }
             return;
           }
           if (key === "providers") {
             if (!Array.isArray(effectiveValue)) {
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalCompletionLock = true;
               return;
             }
             const effList = effectiveValue as ReadonlyArray<LocalModelProviderConfigLike>;
@@ -4438,15 +4499,15 @@ function ensurePluginSettingsController(
                 isLocalIdInProviders(id, effList, knownLocalIds),
               )
             ) {
-              controller.uncertainLocalChatLock = true;
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalChatLock = true;
+              uncertainLocalCompletionLock = true;
             }
             if (
               candidateCompleters.some((id) =>
                 isLocalIdInProviders(id, effList, knownLocalIds),
               )
             ) {
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalCompletionLock = true;
             }
             const anyUseSameFalse =
               getModel().config?.useSameProviderForChatAndCompleter === false ||
@@ -4462,7 +4523,7 @@ function ensurePluginSettingsController(
                   (id) => typeof id === "string" && id.length > 0 && !effList.some((p) => p?.id === id),
                 ))
             ) {
-              controller.uncertainLocalCompletionLock = true;
+              uncertainLocalCompletionLock = true;
             }
           }
         };
@@ -4574,7 +4635,7 @@ function ensurePluginSettingsController(
         }
         pendingWrites = Math.max(0, pendingWrites - 1);
         if (isRoutingWrite) {
-          controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
+          pendingRoutingWrites = Math.max(0, pendingRoutingWrites - 1);
         }
         if (isProvidersWrite && isModelInPlaceWrite) {
           pendingModelProvidersWrites = Math.max(
@@ -4592,7 +4653,7 @@ function ensurePluginSettingsController(
           pendingWrites === 0 &&
           hasNoPendingSaves() &&
           !unmanagedSawRoutingSave &&
-          !controller.startupProbePending
+          !startupProbePending
         ) {
           runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
         }
@@ -4675,7 +4736,7 @@ function ensurePluginSettingsController(
           Boolean(registry.plugins?.[pluginId])
         ) {
           // Wait only for any actively executing internal `_load` microtask (never blocking on
-          // paused `connector.save()` / `connector.fetch()` on `controller.queue`).
+          // paused `connector.save()` / `connector.fetch()` on `queue`).
           await internalLoadChain.catch(() => {});
           const existingPlugin = registry.plugins?.[pluginId];
           if (existingPlugin && typeof existingPlugin === "object") {
@@ -4736,7 +4797,7 @@ function ensurePluginSettingsController(
         }
         const isExternalSave = targetPlugin === pluginId && !matchesManagedSave;
         const externalSaveNeedsLock = (): boolean =>
-          rawTextHasRoutingMismatch(controller.latestRawSettings, raw) ||
+          rawTextHasRoutingMismatch(latestRawSettings, raw) ||
           pendingWrites > 0 ||
           activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
@@ -4745,14 +4806,14 @@ function ensurePluginSettingsController(
         if (isExternalSave) {
           pendingUnwrappedReloadExtEpoch = undefined;
           pendingUnownedSwitchCleanupExtEpoch = undefined;
-          startedSyncOnStack = inRecoveryReloadDepth > 0 && recoveryAwaitNotification;
+          startedSyncOnStack = inRecoveryReloadDepth > 0 && inSyncPluginChangedEmitDepth > 0;
           if (!startedSyncOnStack) {
             syncFeedbackEmits = 0;
           }
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
           if (externalSaveNeedsLock()) {
-            if (unmanagedSaves.size > 0 || (pendingWrites === 0 && controller.hasPendingRegistrySave())) {
+            if (unmanagedSaves.size > 0 || (pendingWrites === 0 && hasPendingRegistrySave())) {
               unmanagedSawRoutingSave = true;
             }
             setRoutingLocks(true);
@@ -4809,7 +4870,7 @@ function ensurePluginSettingsController(
         const initiatedTrusted =
           isManaged ||
           unmanagedSaves.size > 0 ||
-          controller.hasPendingRegistrySave();
+          hasPendingRegistrySave();
         const fetchSeq = ++storageFetchSeq;
         if (isManaged) {
           currentManagedAttemptMaxSeq = Math.max(currentManagedAttemptMaxSeq, fetchSeq);
@@ -5007,7 +5068,7 @@ function ensurePluginSettingsController(
         const hasUnmanagedSaveInFlight =
           drainingUnmanagedSaves ||
           unmanagedSaves.size > 0 ||
-          (pendingWrites === 0 && controller.hasPendingRegistrySave());
+          (pendingWrites === 0 && hasPendingRegistrySave());
         const saveCommitEpochStart = storageSaveCommitEpoch;
         const loadEpochStart = unmanagedSettlementEpoch;
         const managedOpEpochStart = startedManagedOpEpoch;
@@ -5092,7 +5153,7 @@ function ensurePluginSettingsController(
                   continue;
                 }
                 if (
-                  !hasRawRoutingMismatch(controller.latestRawSettings) &&
+                  !hasRawRoutingMismatch(latestRawSettings) &&
                   storageSaveCommitEpoch === attemptSaveCommitEpoch &&
                   externalSaveActivityEpoch === attemptExtEpoch &&
                   activeExternalSaveDepth === 0 &&
@@ -5261,9 +5322,9 @@ function ensurePluginSettingsController(
         }
         syncFeedbackEmits = 0;
         recoveryBackoffLevel = 0;
-        controller.watchUnmanagedPendingSave();
+        watchUnmanagedPendingSave();
         pendingWrites += 1;
-        controller.pendingRoutingWrites += 1;
+        pendingRoutingWrites += 1;
         writeEpoch += 1;
         const queued = controller.enqueue(async () => {
           let reloadThrew = false;
@@ -5291,7 +5352,7 @@ function ensurePluginSettingsController(
             throw err;
           } finally {
             pendingWrites = Math.max(0, pendingWrites - 1);
-            controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
+            pendingRoutingWrites = Math.max(0, pendingRoutingWrites - 1);
             drainPendingExternalRecovery(reloadThrew);
             notifyDurabilityStatusIfChanged();
           }
@@ -5314,18 +5375,18 @@ function ensurePluginSettingsController(
     RAW_SETTINGS_CONTROLLERS.set(rawSettings, controller);
   }
 
-  controller.watchUnmanagedPendingSave();
+  watchUnmanagedPendingSave();
   if (
     canStartupProbe &&
     unmanagedSaves.size === 0 &&
-    !controller.hasPendingRegistrySave()
+    !hasPendingRegistrySave()
   ) {
     runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
   }
 
   controller.quiesceAndCheckpoint = async (model: LocalModelSettingsModelLike): Promise<void> => {
-    controller.latestSettingsModel = model;
-    controller.latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
+    latestSettingsModel = model;
+    latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
     // Loop until every real write accepted before or during checkpoint reload AND any pre-existing
     // SettingRegistry._saveQueue entry have settled (keyed on `writeEpoch` + `hasPendingWrites`
     // so two concurrent `quiesceAndCheckpoint` calls never ping-pong each other).
@@ -5405,7 +5466,7 @@ function ensurePluginSettingsController(
 
   controller.drainQueuedWrites = async (): Promise<void> => {
     while (true) {
-      const q = controller.queue;
+      const q = queue;
       const pendingReg = pluginId ? registry?._saveQueue?.get(pluginId) : undefined;
       await q.catch(() => {});
       if (pendingReg) {
@@ -5413,7 +5474,7 @@ function ensurePluginSettingsController(
       }
       const nextPendingReg = pluginId ? registry?._saveQueue?.get(pluginId) : undefined;
       if (
-        controller.queue === q &&
+        queue === q &&
         pendingWrites === 0 &&
         unmanagedSaves.size === 0 &&
         (!nextPendingReg || nextPendingReg === pendingReg)
@@ -5424,8 +5485,8 @@ function ensurePluginSettingsController(
   };
 
   controller.rollback = async (model: LocalModelSettingsModelLike): Promise<void> => {
-    controller.latestSettingsModel = model;
-    controller.latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
+    latestSettingsModel = model;
+    latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
     await controller.enqueue(async () => {
       if (hasVerified() && typeof lastDurableRaw === "string") {
         try {
