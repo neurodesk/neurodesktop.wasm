@@ -2973,22 +2973,19 @@ export function installZeroEgressPersonaGuard(
                 }
               }
             }
-            // Advance past any immediately following assistant replies of the preceding turn so
-            // delayed Persona + direct deliveries never split an earlier user turn from its answer
-            // (Codex R79 P2).
-            while (daAnchor !== undefined && daAnchor < emittedIsBot.length && emittedIsBot[daAnchor]) {
-              daAnchor += 1;
-            }
             const botAnchor = botPosByDs.get(ds);
             // Prefer the earlier of completion-time preceding-message anchor (`daAnchor`) and
-            // chat-model bot position (`botAnchor`) so delayed `sendMessage` / WebSocket delivery
-            // never moves a completed direct conversation after later turns (Codex R78 P2 #2).
-            directAnchors.set(
-              ds,
+            // chat-model bot position (`botAnchor`), then advance past any immediately following
+            // assistant replies (including leading bot/welcome messages) so dual delayed replies in
+            // EITHER delivery order never split an earlier user turn from its answer (Codex R79/R80 P2).
+            let anchor =
               daAnchor !== undefined && botAnchor !== undefined
                 ? Math.min(daAnchor, botAnchor)
-                : (daAnchor ?? botAnchor ?? emittedIdx),
-            );
+                : (daAnchor ?? botAnchor ?? emittedIdx);
+            while (anchor < emittedIsBot.length && emittedIsBot[anchor]) {
+              anchor += 1;
+            }
+            directAnchors.set(ds, anchor);
           }
           rebuildInput = deduped;
         }

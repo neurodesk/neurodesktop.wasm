@@ -29677,10 +29677,19 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           fx.dispose();
         }
 
-        // Part (d) — Codex R79 P2 (R80-A): BOTH T1 reply AND Direct reply delayed while T1 and Direct
-        // complete, then delivered in order (both directly before switch AND with T2 before Direct reply)
-        // MUST preserve `T1 -> T1_reply -> Direct -> Direct_reply` without splitting T1 from its answer!
-        for (const extraTurnBeforeDirectDelivery of [false, true] as const) {
+        // Part (d) — Codex R79/R80 P2 & Opus R80 P2: BOTH T1 reply AND Direct reply delayed while T1 and
+        // Direct complete, then delivered in EITHER order (`t1First` OR `directFirst`, both directly before
+        // switch AND with an extra T2 turn before Direct reply) MUST preserve
+        // `T1 -> T1_reply -> Direct -> Direct_reply` without splitting T1 from its answer!
+        const dualDelayCases: Array<{
+          deliveryOrder: "t1First" | "directFirst";
+          extraTurnBeforeDirectDelivery: boolean;
+        }> = [
+          { deliveryOrder: "t1First", extraTurnBeforeDirectDelivery: false },
+          { deliveryOrder: "t1First", extraTurnBeforeDirectDelivery: true },
+          { deliveryOrder: "directFirst", extraTurnBeforeDirectDelivery: false },
+        ];
+        for (const { deliveryOrder, extraTurnBeforeDirectDelivery } of dualDelayCases) {
           const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
           const mgr = fx.mgr as unknown as {
             agentEvent: { connect: (fn: unknown, thisArg?: unknown) => void };
@@ -29717,8 +29726,9 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           const delayT1Send = createDeferred();
           const delayDirectSend = createDeferred();
           let botSeq = 0;
+          const tag = `${deliveryOrder}-${extraTurnBeforeDirectDelivery}`;
           const chatModel = {
-            id: `r80a-dual-delay-${extraTurnBeforeDirectDelivery}`,
+            id: `r80a-dual-delay-${tag}`,
             messages: chatMessages,
             messagesUpdated: { connect: () => {}, disconnect: () => {} },
             updateWriters: () => {},
@@ -29731,7 +29741,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             },
             sendMessage: async (msg: { body: string }) => {
               const seq = ++botSeq;
-              const bid = `r80a-bot-${extraTurnBeforeDirectDelivery}-${seq}`;
+              const bid = `r80a-bot-${tag}-${seq}`;
               if (seq === 1) await delayT1Send.promise;
               if (seq === 2) await delayDirectSend.promise;
               chatMessages.push({
@@ -29768,28 +29778,32 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           mgr.agentEvent.connect(realPersona._onAgentEvent, realPersona);
 
           // Complete T1 and Direct while BOTH bot deliveries are pending:
-          const t1 = { id: `r80-t1-${extraTurnBeforeDirectDelivery}`, body: "R80_T1", sender: { bot: false } };
+          const t1 = { id: `r80-t1-${tag}`, body: "R80_T1", sender: { bot: false } };
           chatMessages.push(t1);
           await realPersona._respond(t1.id, t1.body);
           await mgr.generateResponse("R80_DIRECT");
 
-          // Deliver T1 reply first:
-          delayT1Send.resolve();
-          for (let i = 0; i < 8; i++) await Promise.resolve();
-
-          if (extraTurnBeforeDirectDelivery) {
-            const t2 = { id: "r80-t2-mid", body: "R80_T2", sender: { bot: false } };
-            chatMessages.push(t2);
-            await realPersona._respond(t2.id, t2.body);
-            for (let i = 0; i < 6; i++) await Promise.resolve();
+          if (deliveryOrder === "t1First") {
+            delayT1Send.resolve();
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            if (extraTurnBeforeDirectDelivery) {
+              const t2 = { id: `r80-t2-${tag}`, body: "R80_T2", sender: { bot: false } };
+              chatMessages.push(t2);
+              await realPersona._respond(t2.id, t2.body);
+              for (let i = 0; i < 6; i++) await Promise.resolve();
+            }
+            delayDirectSend.resolve();
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+          } else {
+            // Reverse delivery order: Direct reply arrives BEFORE T1 reply!
+            delayDirectSend.resolve();
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            delayT1Send.resolve();
+            for (let i = 0; i < 8; i++) await Promise.resolve();
           }
 
-          // Deliver Direct reply next:
-          delayDirectSend.resolve();
-          for (let i = 0; i < 8; i++) await Promise.resolve();
-
           // Switch to R2:
-          const tSwitch = { id: `r80-sw-${extraTurnBeforeDirectDelivery}`, body: "R80_SWITCH", sender: { bot: false } };
+          const tSwitch = { id: `r80-sw-${tag}`, body: "R80_SWITCH", sender: { bot: false } };
           chatMessages.push(tSwitch);
           await realPersona._respond(tSwitch.id, tSwitch.body, undefined, "R2");
 
@@ -29813,7 +29827,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           assert.deepEqual(
             capturedPrompts[capturedPrompts.length - 1],
             expected,
-            `R79-A (d, extraTurn=${extraTurnBeforeDirectDelivery}): dual delayed replies MUST preserve T1 -> T1_reply -> Direct -> Direct_reply`,
+            `R79-A (d, ${tag}): dual delayed replies MUST preserve T1 -> T1_reply -> Direct -> Direct_reply`,
           );
           fx.dispose();
         }
