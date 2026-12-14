@@ -28,6 +28,23 @@ const isStr = (v: unknown): v is string => typeof v === "string";
 const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const isObj = <T>(v: T): v is Extract<NonNullable<T>, object> => Boolean(v && typeof v === "object");
 const isArr = Array.isArray;
+const toJson = JSON.stringify;
+const safeJson = (v: unknown): string | undefined => {
+  try {
+    return toJson(v);
+  } catch {
+    return undefined;
+  }
+};
+const getActive = (m?: GuardableAgentManager | null): string | undefined => m?.activeProvider;
+const getSm = (x?: { _settingsModel?: GuardableAgentManager["_settingsModel"] } | null) =>
+  x?._settingsModel;
+const getCfg = (m?: GuardableAgentManager | null) => m?._agentConfig;
+const getProv = (sm?: GuardableAgentManager["_settingsModel"] | null, id?: unknown) =>
+  isNonEmptyStr(id) ? sm?.getProvider?.(id) : undefined;
+const getBridge = (m?: GuardableAgentManager | null): ManagerPrivacyBridge | undefined =>
+  m ? managerPrivacyBridges.get(m) : undefined;
+const getHist = (m?: GuardableAgentManager | null) => m?._history;
 const proxyWith = <T extends object>(
   obj: T,
   onGet: (target: T, prop: string | symbol) => { value: unknown } | undefined,
@@ -129,6 +146,10 @@ export interface GuardableChatModel {
   ready?: Promise<unknown>;
   messages?: readonly GuardableChatMessage[];
   sendMessage?: (...args: unknown[]) => Promise<string | null | undefined> | string | null | undefined;
+  disposed?: {
+    connect?: (slot: () => void) => void;
+    disconnect?: (slot: () => void) => void;
+  };
 }
 
 export interface GuardablePersona {
@@ -142,6 +163,7 @@ export interface GuardablePersona {
     config?: { defaultProvider?: string };
     getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
   };
+  dispose?: () => void;
   _respond?: (
     messageId: string,
     body: string,
@@ -183,13 +205,13 @@ interface LocalTurnGuardContext {
 interface ManagerPrivacyBridge {
   t: () => void;
   rt: <T>(fn: () => T) => T;
-  ct: (messages: unknown[]) => void;
-  ap: (getCandidates: () => readonly LocalTurnGuardContext[]) => void;
+  ct: (messages: unknown[], trustedRemote: boolean, mergeDirect: boolean) => void;
+  ap: (getCandidates: () => readonly LocalTurnGuardContext[]) => () => void;
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
-  eo: (eventKey: string) => boolean | undefined;
-  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; hd: boolean };
-  oc: (fn: () => void) => void;
+  eo: (eventKey: string) => { l: boolean; ce: number } | undefined;
+  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; ad: boolean };
+  oc: (fn: () => void) => () => void;
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -297,6 +319,7 @@ interface ActiveGeneration {
   readonly t?: LocalTurnGuardContext;
   readonly loc: boolean;
   readonly rk?: string;
+  readonly ce: number;
   readonly sn: Set<unknown>;
   u?: unknown;
   s: boolean;
@@ -326,13 +349,12 @@ const isRemoteSnapshot = (s: AgentBuildSnapshot): boolean =>
 
 const getLiveProviderCfg = (
   mgr: GuardableAgentManager | null | undefined,
-  id: unknown = mgr?.activeProvider,
-): { id?: string; provider?: string } | null | undefined =>
-  isNonEmptyStr(id) ? mgr?._settingsModel?.getProvider?.(id) : undefined;
+  id: unknown = getActive(mgr),
+): { id?: string; provider?: string } | null | undefined => getProv(getSm(mgr), id);
 
 const getRemoteEndpointKey = (
   mgr: GuardableAgentManager | null | undefined,
-  id: unknown = mgr?.activeProvider,
+  id: unknown = getActive(mgr),
 ): string | undefined => {
   const cfg = getLiveProviderCfg(mgr, id) as
     | {
@@ -346,7 +368,7 @@ const getRemoteEndpointKey = (
     | null
     | undefined;
   if (!cfg || !isNonEmptyStr(id) || cfg.provider === LOCAL_ID) return undefined;
-  return JSON.stringify([
+  return toJson([
     id,
     cfg.provider ?? "",
     cfg.model ?? "",
@@ -412,10 +434,10 @@ export function installZeroEgressAgentManagerGuard(
   const tracksEndpointKey =
     isFn(origSetActiveProvider) &&
     isFn(origPrepareAgentConfig) &&
-    isFn(manager._settingsModel?.getProvider);
+    isFn(getSm(manager)?.getProvider);
   // Invalidate any pre-install Remote `_agent` whose `_agentConfig` bypassed `guardedPrepareAgentConfig`
   // so it cannot dispatch prompts without verified endpoint identity (Codex R58 P1 #1).
-  const initCfg = manager._agentConfig;
+  const initCfg = getCfg(manager);
   if (
     tracksEndpointKey &&
     manager._agent &&
@@ -433,7 +455,7 @@ export function installZeroEgressAgentManagerGuard(
   let clearInternalStopDepth = 0;
   let externalStopSeq = 0;
   let generationActivitySeq = 0;
-  let hasDirectHistory = false;
+  const directHistoryEntries = new WeakSet<object>();
   let pendingClearPromise: Promise<void> | undefined;
   const clearListeners = new Set<() => void>();
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
@@ -444,10 +466,14 @@ export function installZeroEgressAgentManagerGuard(
   const activeGenerations: ActiveGeneration[] = [];
   let liveLocalStreams = 0;
   let lastYieldedStreamIsLocal: boolean | undefined = undefined;
-  const eventOrigins = new Map<string, boolean>();
+  const eventOrigins = new Map<string, { l: boolean; ce: number }>();
   const recordEventOrigin = (key: string, isLocal: boolean): void => {
+    const eventCe = pendingClearPromise ? clearHistoryEpoch - 1 : clearHistoryEpoch;
     const prev = eventOrigins.get(key);
-    eventOrigins.set(key, prev === true || isLocal);
+    eventOrigins.set(key, {
+      l: prev?.l === true || isLocal,
+      ce: prev ? Math.min(prev.ce, eventCe) : eventCe,
+    });
     if (eventOrigins.size > 2000) {
       const oldest = eventOrigins.keys().next().value;
       if (oldest !== undefined) eventOrigins.delete(oldest);
@@ -462,7 +488,7 @@ export function installZeroEgressAgentManagerGuard(
   const toolCallBindings = new Map<string, ApprovalBinding>();
 
   const captureCurrentSnapshot = (): AgentBuildSnapshot => {
-    const cfg = manager._agentConfig;
+    const cfg = getCfg(manager);
     const pid = cfg?.providerInfo?.id;
     const model = cfg?.model;
     const providerClaimsLocal = pid === LOCAL_ID;
@@ -488,7 +514,7 @@ export function installZeroEgressAgentManagerGuard(
 
   const bindLocalConsentIfAllowed = (
     mgr: GuardableAgentManager,
-    liveId: unknown = mgr.activeProvider,
+    liveId: unknown = getActive(mgr),
     liveCfg = getLiveProviderCfg(mgr, liveId),
   ): void => {
     const liveIsLocal = liveCfg?.provider === LOCAL_ID;
@@ -508,7 +534,7 @@ export function installZeroEgressAgentManagerGuard(
     snap?: AgentBuildSnapshot,
     forceLiveAgent = false,
   ): boolean => {
-    const effectiveId = mgr.activeProvider;
+    const effectiveId = getActive(mgr);
     const liveCfg = getLiveProviderCfg(mgr, effectiveId);
     const liveIsLocal = liveCfg?.provider === LOCAL_ID;
     // Establish Local consent before dispatch on empty-pin transitions (e.g. `setActiveProvider("")`
@@ -662,16 +688,68 @@ export function installZeroEgressAgentManagerGuard(
         trustedRemoteHistoryDepth -= 1;
       }
     },
-    ct: (messages: unknown[]): void => {
+    ct: (messages: unknown[], trustedRemote: boolean, mergeDirect: boolean): void => {
       if (!isFn(origSetHistory)) return;
-      runInternalStop(() => origSetHistory.call(manager, messages));
-      tagRemoteHistory(manager._history);
-      recordKnownHistory(manager._history);
+      const directSlice: Array<{ m: unknown; l: boolean }> = [];
+      const curHist = getHist(manager);
+      if (mergeDirect && isArr(curHist)) {
+        for (const m of curHist) {
+          if (!isObj(m) || !directHistoryEntries.has(m)) continue;
+          const isEntryLocal = localOriginMessages.has(m);
+          if (trustedRemote && isEntryLocal) continue;
+          directSlice.push({ m, l: isEntryLocal });
+        }
+      }
+      const combined =
+        directSlice.length > 0 ? [...messages, ...directSlice.map((d) => d.m)] : messages;
+      runInternalStop(() => origSetHistory.call(manager, combined));
+      const hist = getHist(manager);
+      if (trustedRemote) {
+        tagRemoteHistory(hist);
+      } else {
+        localHistoryTainted = true;
+        tagHistoryEntries(true);
+      }
+      recordKnownHistory(hist);
+      if (directSlice.length > 0 && isArr(hist)) {
+        if (hist.length === combined.length) {
+          for (let i = 0; i < directSlice.length; i++) {
+            const s = hist[messages.length + i];
+            if (!isObj(s)) continue;
+            directHistoryEntries.add(s);
+            if (!trustedRemote && !directSlice[i].l) {
+              localOriginMessages.delete(s);
+              remoteOriginMessages.add(s);
+            }
+          }
+        } else {
+          const sigs = new Map<string, number>();
+          for (const d of directSlice) {
+            const k = safeJson(d.m);
+            if (k !== undefined) sigs.set(k, (sigs.get(k) ?? 0) + 1);
+          }
+          for (let i = hist.length - 1; i >= 0 && sigs.size > 0; i--) {
+            const s = hist[i];
+            if (!isObj(s)) continue;
+            const k = safeJson(s);
+            const rem = k !== undefined ? sigs.get(k) : undefined;
+            if (rem) {
+              directHistoryEntries.add(s);
+              if (rem === 1) sigs.delete(k!);
+              else sigs.set(k!, rem - 1);
+            }
+          }
+        }
+      }
     },
     ap: (getCandidates) => {
       if (!implicitTurnCandidatePools.includes(getCandidates)) {
         implicitTurnCandidatePools.push(getCandidates);
       }
+      return () => {
+        const idx = implicitTurnCandidatePools.indexOf(getCandidates);
+        if (idx >= 0) implicitTurnCandidatePools.splice(idx, 1);
+      };
     },
     gt: async (turn, message) => {
       const prev = pendingExplicitTurn;
@@ -692,10 +770,13 @@ export function installZeroEgressAgentManagerGuard(
       ss: externalStopSeq,
       pc: Boolean(pendingClearPromise),
       gs: generationActivitySeq,
-      hd: hasDirectHistory,
+      ad: activeGenerations.some((g) => !g.t && g.ce === clearHistoryEpoch),
     }),
     oc: (fn: () => void) => {
       clearListeners.add(fn);
+      return () => {
+        clearListeners.delete(fn);
+      };
     },
   });
 
@@ -1049,7 +1130,7 @@ export function installZeroEgressAgentManagerGuard(
       this: GuardableAgentManager,
       provider: string,
     ) {
-      const prevProvider = this.activeProvider;
+      const prevProvider = getActive(this);
       const prevPin = (this as { _activeProvider?: unknown })._activeProvider;
       if (turnDepth > 0 && activeTurnStartedLocal && provider !== prevProvider) {
         abortLocalTurnForProviderChange();
@@ -1057,7 +1138,8 @@ export function installZeroEgressAgentManagerGuard(
       const wasBlockedLocal = isLocalBoundDispatchedRemotely(this);
       markExplicitManagerProviderOverride(this, provider);
       const hasProvider = isNonEmptyStr(provider);
-      const effectiveTargetId = hasProvider ? provider : this._settingsModel?.config?.defaultProvider;
+      const sm = getSm(this);
+      const effectiveTargetId = hasProvider ? provider : sm?.config?.defaultProvider;
       const selectedCfg = getLiveProviderCfg(this, effectiveTargetId);
       let enteredExplicitRemote = false;
       if (selectedCfg?.provider === LOCAL_ID) {
@@ -1068,7 +1150,7 @@ export function installZeroEgressAgentManagerGuard(
       } else if (
         hasProvider &&
         ((selectedCfg && selectedCfg.provider !== LOCAL_ID) ||
-          (!selectedCfg && !isFn(this._settingsModel?.getProvider)))
+          (!selectedCfg && !isFn(sm?.getProvider)))
       ) {
         // Explicit selection of a currently-Remote provider (or minimal stub without `getProvider()`)
         // grants Remote consent for this switch; unresolved real IDs preserve Local consent (Codex R51 P0-2).
@@ -1120,10 +1202,10 @@ export function installZeroEgressAgentManagerGuard(
       this: GuardableAgentManager,
       ...args: unknown[]
     ) {
-      const beforeCfg = this._agentConfig;
+      const beforeCfg = getCfg(this);
       const prepKey = getRemoteEndpointKey(this);
       const res = await origPrepareAgentConfig.apply(this, args);
-      const cfg = this._agentConfig;
+      const cfg = getCfg(this);
       // Bind endpoint identity strictly to the NEW `_agentConfig` actually committed so `textResponse()`
       // and failures between `_createModel()` and `_agentConfig = ...` never corrupt identity
       // (Codex R57 P1 #3 & Opus R57 P2-1).
@@ -1145,7 +1227,7 @@ export function installZeroEgressAgentManagerGuard(
         throw makeAbortError();
       }
       // Check BOTH cached `_agentConfig` AND live `activeProvider` (which `_createModel()` actually uses).
-      const liveProviderCfg = this._settingsModel?.getProvider?.(this.activeProvider);
+      const liveProviderCfg = getProv(getSm(this), getActive(this));
       const liveIsLocal =
         liveProviderCfg !== undefined
           ? liveProviderCfg?.provider === LOCAL_ID
@@ -1226,10 +1308,10 @@ export function installZeroEgressAgentManagerGuard(
       };
       const readLiveEntry = () => {
         const snap = captureCurrentSnapshot();
-        const id = this.activeProvider;
+        const id = getActive(this);
         const cfg = getLiveProviderCfg(this, id);
         const hasAgent =
-          this._agent !== null && (Boolean(this._agent) || this._settingsModel?.getProvider === undefined);
+          this._agent !== null && (Boolean(this._agent) || getSm(this)?.getProvider === undefined);
         const recLocal = !hasAgent && cfg?.provider === LOCAL_ID;
         return {
           snap,
@@ -1344,17 +1426,18 @@ export function installZeroEgressAgentManagerGuard(
         activeGenerateTurns.push(ownedTurn);
       }
 
+      const myClearEpoch = clearHistoryEpoch;
       const gen: ActiveGeneration = {
         m: message,
         t: ownedTurn,
         loc: entryClaimsLocal,
         rk: !entryClaimsLocal ? (ownedTurn?.rk ?? liveRemoteKey) : undefined,
+        ce: myClearEpoch,
         sn: new Set<unknown>(),
         s: false,
         blk: false,
       };
       generationActivitySeq += 1;
-      if (!ownedTurn) hasDirectHistory = true;
       activeGenerations.push(gen);
 
       turnDepth += 1;
@@ -1388,7 +1471,6 @@ export function installZeroEgressAgentManagerGuard(
       // isolate its `_controller` so concurrent completions never null another turn's signal (Codex R62 P3),
       // and intercept `_history.push` so unsent/cleared generations NEVER append into shared history
       // even for a single microtask (Codex R63 P1 #2 & P2).
-      const myClearEpoch = clearHistoryEpoch;
       let resolveGenDone!: () => void;
       const genDone = new Promise<void>((r) => {
         resolveGenDone = r;
@@ -1474,6 +1556,9 @@ export function installZeroEgressAgentManagerGuard(
             blockGen(gen);
           }
           const hist = this._history;
+          const endedAsLocal =
+            startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
+          const newDirectEntries: object[] = [];
           if (gen.blk && !gen.s && isArr(hist)) {
             for (let i = hist.length - 1; i >= 0; i--) {
               const entry = hist[i] as { role?: unknown; content?: unknown } | undefined;
@@ -1490,33 +1575,45 @@ export function installZeroEgressAgentManagerGuard(
                 break;
               }
             }
-          } else if (isArr(hist) && activeGenerations.length > 0) {
-            // Record ONLY this completed generation's own newly pushed entries into still-active
-            // generations so a concurrent generation's pending unsent error history is NEVER marked
-            // known before its own cleanup runs (Codex R59 P1 #1).
-            let startIdx = gen.u ? hist.lastIndexOf(gen.u) : -1;
-            if (startIdx < 0) {
-              for (let i = hist.length - 1; i >= 0; i--) {
-                const e = hist[i] as { role?: unknown; content?: unknown } | undefined;
-                if (!gen.sn.has(e) && isObj(e) && e.role === "user" && e.content === gen.m) {
-                  startIdx = i;
-                  break;
+          } else if (isArr(hist)) {
+            if (activeGenerations.length > 0) {
+              // Record ONLY this completed generation's own newly pushed entries into still-active
+              // generations so a concurrent generation's pending unsent error history is NEVER marked
+              // known before its own cleanup runs (Codex R59 P1 #1).
+              let startIdx = gen.u ? hist.lastIndexOf(gen.u) : -1;
+              if (startIdx < 0) {
+                for (let i = hist.length - 1; i >= 0; i--) {
+                  const e = hist[i] as { role?: unknown; content?: unknown } | undefined;
+                  if (!gen.sn.has(e) && isObj(e) && e.role === "user" && e.content === gen.m) {
+                    startIdx = i;
+                    break;
+                  }
                 }
               }
-            }
-            if (startIdx >= 0) {
-              for (const g of activeGenerations) {
-                g.sn.add(hist[startIdx]);
-                for (let j = startIdx + 1; j < hist.length; j++) {
+              if (startIdx >= 0) {
+                for (let j = startIdx; j < hist.length; j++) {
                   const m = hist[j] as { role?: unknown } | undefined;
-                  if (isObj(m) && m.role === "user") break;
-                  g.sn.add(m);
+                  if (j > startIdx && isObj(m) && m.role === "user") break;
+                  for (const g of activeGenerations) g.sn.add(m);
+                  if (!ownedTurn && clearHistoryEpoch === myClearEpoch && isObj(m)) {
+                    newDirectEntries.push(m);
+                  }
                 }
+              }
+            } else if (!ownedTurn && clearHistoryEpoch === myClearEpoch) {
+              for (const m of hist) {
+                if (isObj(m) && !gen.sn.has(m)) newDirectEntries.push(m);
               }
             }
           }
-          const endedAsLocal =
-            startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
+          for (const m of newDirectEntries) {
+            directHistoryEntries.add(m);
+            if (gen.loc || endedAsLocal) {
+              localOriginMessages.add(m);
+            } else if (!localOriginMessages.has(m)) {
+              remoteOriginMessages.add(m);
+            }
+          }
           if (endedAsLocal && turn) {
             turn.hit = true;
           }
@@ -1544,8 +1641,13 @@ export function installZeroEgressAgentManagerGuard(
   if (isFn(origClearHistory)) {
     manager.clearHistory = async function guardedClearHistory(this: GuardableAgentManager) {
       clearHistoryEpoch += 1;
-      hasDirectHistory = false;
-      for (const fn of clearListeners) fn();
+      for (const fn of [...clearListeners]) {
+        try {
+          fn();
+        } catch {
+          // Isolate listener errors so disposed personas never prevent clearHistory().
+        }
+      }
       const prevClear = pendingClearPromise;
       let doneClear!: () => void;
       const myClear = new Promise<void>((r) => {
@@ -1761,6 +1863,7 @@ export function installZeroEgressPersonaGuard(
   guardedPersonas.add(persona);
 
   const getModel = (): GuardableChatModel | undefined => persona._model ?? persona.model;
+  const getMsgs = (): readonly GuardableChatMessage[] => getModel()?.messages ?? [];
   const getChatKey = (): string | undefined => {
     const m = getModel();
     return m?.name || m?.id || undefined;
@@ -1769,24 +1872,28 @@ export function installZeroEgressPersonaGuard(
   const isLocalProviderConfigId = (configId: string | undefined): boolean => {
     if (!configId) return false;
     if (configId === LOCAL_ID) return true;
-    const cfg = persona._settingsModel?.getProvider?.(configId);
-    return cfg?.provider === LOCAL_ID;
+    return (
+      getProv(getSm(persona), configId)?.provider === LOCAL_ID ||
+      getProv(getSm(getAgent()), configId)?.provider === LOCAL_ID
+    );
   };
   const isMgrLocal = (m: GuardableAgentManager | undefined = getAgent()): boolean =>
-    isLocalProviderConfigId(m?.activeProvider);
+    isLocalProviderConfigId(getActive(m));
   const isKnownRemoteProviderConfigId = (configId: string | undefined): boolean => {
-    if (!configId || configId === LOCAL_ID) return false;
-    const cfg = persona._settingsModel?.getProvider?.(configId);
+    if (!configId || configId === LOCAL_ID || isLocalProviderConfigId(configId)) return false;
+    const cfg = getProv(getSm(getAgent()), configId) ?? getProv(getSm(persona), configId);
     return Boolean(cfg && cfg.provider && cfg.provider !== LOCAL_ID);
   };
 
-  const isAgentStrictlyLocal = (mgr: GuardableAgentManager | undefined): boolean =>
-    Boolean(
+  const isAgentStrictlyLocal = (mgr: GuardableAgentManager | undefined): boolean => {
+    const cfg = getCfg(mgr);
+    return Boolean(
       mgr &&
         mgr._agent !== null &&
-        (mgr._agentConfig?.providerInfo?.id === LOCAL_ID ||
-          (mgr._agentConfig?.model !== undefined && isLocalModelFn(mgr._agentConfig.model))),
+        (cfg?.providerInfo?.id === LOCAL_ID ||
+          (cfg?.model !== undefined && isLocalModelFn(cfg.model))),
     );
+  };
 
   // Per-persona turn isolation state so overlapping `_respond()` calls neither cross-block nor
   // cross-attribute user prompts or bot replies, and in-flight remote prompts are NOT persisted
@@ -1796,13 +1903,39 @@ export function installZeroEgressPersonaGuard(
   const knownPromptIds = new Set<string>();
   const claimedBotIds = new Set<string>();
 
+  let disposed = false;
+  const disposeUnsubs = new Set<() => void>();
+  const attachedBridges = new WeakSet<ManagerPrivacyBridge>();
+  const cleanupPersona = (): void => {
+    if (disposed) return;
+    disposed = true;
+    for (const unsub of disposeUnsubs) unsub();
+    disposeUnsubs.clear();
+    try {
+      getModel()?.disposed?.disconnect?.(cleanupPersona);
+    } catch {
+      // Ignore already-disposed signal
+    }
+  };
+  getModel()?.disposed?.connect?.(cleanupPersona);
+  const origDispose = persona.dispose;
+  if (isFn(origDispose)) {
+    persona.dispose = function guardedPersonaDispose(this: GuardablePersona) {
+      cleanupPersona();
+      return origDispose.call(this);
+    };
+  }
+
   const getActiveTurnCandidates = (): readonly LocalTurnGuardContext[] => [...activeTurns];
 
   const attachImplicitResolver = (mgr: GuardableAgentManager | undefined): void => {
     if (!mgr) return;
-    const bridge = managerPrivacyBridges.get(mgr);
+    const bridge = getBridge(mgr);
     if (bridge) {
-      bridge.ap(getActiveTurnCandidates);
+      if (!disposed && !attachedBridges.has(bridge)) {
+        attachedBridges.add(bridge);
+        disposeUnsubs.add(bridge.ap(getActiveTurnCandidates));
+      }
       return;
     }
     let state = personaUnguardedTurnState.get(mgr);
@@ -1821,10 +1954,11 @@ export function installZeroEgressPersonaGuard(
           if (capturedState.p === turn) {
             capturedState.p = undefined;
           }
-          const hasAgentConfig = Boolean(this._agentConfig);
+          const hasAgentConfig = Boolean(getCfg(this));
+          const isCurLocal = () => isLocalProviderConfigId(getActive(this));
           const entryLocal = hasAgentConfig
-            ? isAgentStrictlyLocal(this) && isLocalProviderConfigId(this.activeProvider)
-            : isLocalProviderConfigId(this.activeProvider);
+            ? isAgentStrictlyLocal(this) && isCurLocal()
+            : isCurLocal();
           if (turn?.loc && !entryLocal) {
             turn.blk = true;
             turn.hit = true;
@@ -1833,7 +1967,7 @@ export function installZeroEgressPersonaGuard(
           }
           if (
             turn?.rk &&
-            !isLocalProviderConfigId(this.activeProvider) &&
+            !isCurLocal() &&
             getRemoteEndpointKey(this) !== turn.rk
           ) {
             turn.blk = true;
@@ -1842,7 +1976,7 @@ export function installZeroEgressPersonaGuard(
           }
           if (turn) {
             turn.st = true;
-            if (entryLocal || isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+            if (entryLocal || isAgentStrictlyLocal(this) || isCurLocal()) {
               turn.hit = true;
             }
             turn.onS?.();
@@ -1851,7 +1985,7 @@ export function installZeroEgressPersonaGuard(
             return await origMgrGenerate.call(this, message);
           } finally {
             if (turn) {
-              if (isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+              if (isAgentStrictlyLocal(this) || isCurLocal()) {
                 turn.hit = true;
               }
               turn.onE?.();
@@ -1868,7 +2002,7 @@ export function installZeroEgressPersonaGuard(
   // local or unknown-provenance messages taints its AgentManager without blocking the main thread.
   const syncReopenedLocalTaint = (): LocalChatPrivacySnapshot => {
     const chatKey = getChatKey();
-    const msgs = getModel()?.messages ?? [];
+    const msgs = getMsgs();
     const snap = store.snapshot();
     const explicitLocalIds: string[] = [];
     let hasLocalOrUnknownMsg = snap.isLocalChat(chatKey);
@@ -1887,50 +2021,98 @@ export function installZeroEgressPersonaGuard(
       store.markLocalChat(chatKey, explicitLocalIds);
     }
     if (hasLocalOrUnknownMsg) {
-      const mgr = getAgent();
-      if (mgr) managerPrivacyBridges.get(mgr)?.t();
+      getBridge(getAgent())?.t();
     }
     return snap;
   };
   syncReopenedLocalTaint();
   void getModel()?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
 
+  const bridgeStates = new WeakMap<
+    ManagerPrivacyBridge,
+    { c: number; i: Set<string>; o: WeakSet<object>; p: Set<string>; s: boolean }
+  >();
+  const syncBridgeClearState = (
+    b: ManagerPrivacyBridge | undefined,
+    upToMessageId?: string,
+  ) => {
+    if (!b) return undefined;
+    const st = getBridgeState(b);
+    const liveCe = b.cs().ce;
+    if (liveCe > st.c) {
+      st.c = liveCe;
+      const msgs = getMsgs();
+      const idx = isStr(upToMessageId) ? msgs.findIndex((m) => m.id === upToMessageId) : -1;
+      for (const m of idx === -1 ? msgs : msgs.slice(0, idx)) {
+        if (isNonEmptyStr(m.id)) st.i.add(m.id);
+        if (isObj(m)) st.o.add(m);
+      }
+      for (const pid of st.p) st.i.add(pid);
+    }
+    return st;
+  };
+  const getBridgeState = (b: ManagerPrivacyBridge) => {
+    let st = bridgeStates.get(b);
+    if (!st) {
+      st = { c: 0, i: new Set<string>(), o: new WeakSet<object>(), p: new Set<string>(), s: false };
+      bridgeStates.set(b, st);
+      if (!disposed) {
+        disposeUnsubs.add(
+          b.oc(() => {
+            if (!disposed) syncBridgeClearState(b);
+          }),
+        );
+      }
+    }
+    return st;
+  };
+  const initB = getBridge(getAgent());
+  if (initB) getBridgeState(initB);
+
   // Event-based reply attribution for Jupyternaut 0.22.0 (`_handleMessageStart`, `_handleToolCallStart`,
   // `_handleToolCallComplete`): intercepts `_model.sendMessage` per event so a local reply whose
   // async `sendMessage` / `_waitForMessage` completes during a subsequent remote turn is STILL
-  // attributed to its originating local generation and NEVER claimed as remote history!
-  const resolveEventOriginIsLocal = (eventKey: string | undefined): boolean => {
+  // attributed to its originating local generation and NEVER claimed as remote history, and a
+  // delayed reply whose clear epoch was superseded never leaks across `clearHistory()` (Codex R76 P1 #1).
+  type EventOrigin = { l: boolean; br?: ManagerPrivacyBridge; ce?: number };
+  const resolveEventOrigin = (eventKey: string | undefined): EventOrigin => {
     const mgr = getAgent();
-    const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+    const bridge = getBridge(mgr);
     if (eventKey && bridge?.te()) {
-      const origin = bridge.eo(eventKey);
+      const rec = bridge.eo(eventKey);
       // Fail closed if the manager tracks events but this event ID was never recorded as remote.
-      return origin !== false;
+      return { l: rec?.l !== false, br: bridge, ce: rec?.ce ?? bridge.cs().ce };
     }
-    return (
-      [...activeTurns].some((t) => t.loc || t.hit) ||
-      isMgrLocal(mgr) ||
-      isAgentStrictlyLocal(mgr)
-    );
+    return {
+      l: [...activeTurns].some((t) => t.loc || t.hit) || isMgrLocal(mgr) || isAgentStrictlyLocal(mgr),
+      br: bridge,
+      ce: bridge?.cs().ce,
+    };
   };
+  const isOriginCleared = (o: EventOrigin): boolean =>
+    Boolean(o.br && o.ce !== undefined && o.br.cs().ce !== o.ce);
 
   const recordAttributedBotMessage = (
     chatMsgId: string | null | undefined,
-    originIsLocal: boolean,
+    origin: EventOrigin,
     allowRemoteMark: boolean,
   ): void => {
     if (!isNonEmptyStr(chatMsgId)) return;
     claimedBotIds.add(chatMsgId);
-    if (originIsLocal) {
+    const cleared = isOriginCleared(origin);
+    if (cleared && origin.br) {
+      getBridgeState(origin.br).i.add(chatMsgId);
+    }
+    if (origin.l) {
       store.markLocalChat(getChatKey(), [chatMsgId]);
-    } else if (allowRemoteMark) {
+    } else if (allowRemoteMark && !cleared) {
       store.markRemoteMessages([chatMsgId]);
     }
   };
 
   const createSendMessageProxyPersona = (
     self: GuardablePersona,
-    originIsLocal: boolean,
+    origin: EventOrigin,
     allowRemoteMark: boolean,
     onCaptured?: (id: string) => void,
   ): GuardablePersona =>
@@ -1943,48 +2125,67 @@ export function installZeroEgressPersonaGuard(
           const chatMsgId = await m.sendMessage!(...args);
           if (isNonEmptyStr(chatMsgId)) {
             onCaptured?.(chatMsgId);
-            recordAttributedBotMessage(chatMsgId, originIsLocal, allowRemoteMark);
+            if (origin.br && !isOriginCleared(origin)) {
+              getBridgeState(origin.br).p.add(chatMsgId);
+            }
+            recordAttributedBotMessage(chatMsgId, origin, allowRemoteMark);
           }
           return chatMsgId;
         }),
       };
     });
 
-  const hasEventMessageAttribution = isFn(persona._handleMessageStart);
-  if (isFn(persona._handleMessageStart)) {
-    const origHandleMessageStart = persona._handleMessageStart;
-    persona._handleMessageStart = async function guardedHandleMessageStart(
-      this: GuardablePersona,
-      event: { type?: string; data?: { messageId?: string } },
-    ) {
-      const eventMsgId = isStr(event?.data?.messageId) ? event.data.messageId : undefined;
-      const originIsLocal = resolveEventOriginIsLocal(eventMsgId ? `msg:${eventMsgId}` : undefined);
-      let capturedId: string | undefined;
-      const proxied = createSendMessageProxyPersona(this, originIsLocal, true, (id) => {
-        capturedId = id;
-      });
-      const res = await origHandleMessageStart.call(proxied, event);
-      if (!capturedId) {
-        const streamedId = eventMsgId ? this._streamingMessage?.get?.(eventMsgId)?.id : undefined;
-        recordAttributedBotMessage(streamedId, originIsLocal, true);
-      }
-      return res;
-    };
-  }
-  const wrapToolCallEvent = (key: "_handleToolCallStart" | "_handleToolCallComplete"): void => {
-    const orig = persona[key];
+  const wrapEventHandler = <E>(
+    key: "_handleMessageStart" | "_handleToolCallStart" | "_handleToolCallComplete",
+    getEventKey: (event: E) => string | undefined,
+    allowRemoteMark: boolean,
+    getFallbackId?: (self: GuardablePersona, event: E) => string | undefined,
+  ): void => {
+    const orig = persona[key] as ((event: E) => Promise<void> | void) | undefined;
     if (!isFn(orig)) return;
-    persona[key] = async function guardedHandleToolCallEvent(
+    (persona as Record<string, unknown>)[key] = async function guardedEventHandler(
       this: GuardablePersona,
-      event: { type?: string; data?: { callId?: string } },
+      event: E,
     ) {
-      const callId = isStr(event?.data?.callId) ? event.data.callId : undefined;
-      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
-      return await orig.call(createSendMessageProxyPersona(this, originIsLocal, false), event);
+      const origin = resolveEventOrigin(getEventKey(event));
+      const capturedIds: string[] = [];
+      const proxied = createSendMessageProxyPersona(this, origin, allowRemoteMark, (id) => {
+        capturedIds.push(id);
+      });
+      try {
+        const res = await orig.call(proxied, event);
+        if (capturedIds.length === 0 && getFallbackId) {
+          const fallbackId = getFallbackId(this, event);
+          if (isNonEmptyStr(fallbackId)) {
+            capturedIds.push(fallbackId);
+            recordAttributedBotMessage(fallbackId, origin, allowRemoteMark);
+          }
+        }
+        return res;
+      } finally {
+        if (origin.br && capturedIds.length > 0) {
+          const st = getBridgeState(origin.br);
+          const cleared = isOriginCleared(origin);
+          for (const id of capturedIds) {
+            st.p.delete(id);
+            if (cleared) st.i.add(id);
+          }
+        }
+      }
     };
   };
-  wrapToolCallEvent("_handleToolCallStart");
-  wrapToolCallEvent("_handleToolCallComplete");
+
+  const hasEventMessageAttribution = isFn(persona._handleMessageStart);
+  wrapEventHandler<{ type?: string; data?: { messageId?: string } }>(
+    "_handleMessageStart",
+    (e) => (isStr(e?.data?.messageId) ? `msg:${e.data.messageId}` : undefined),
+    true,
+    (self, e) => (isStr(e?.data?.messageId) ? self._streamingMessage?.get?.(e.data.messageId)?.id : undefined),
+  );
+  const toolEventKey = (e: { type?: string; data?: { callId?: string } }) =>
+    isStr(e?.data?.callId) ? `tool:${e.data.callId}` : undefined;
+  wrapEventHandler("_handleToolCallStart", toolEventKey, false);
+  wrapEventHandler("_handleToolCallComplete", toolEventKey, false);
 
   const runTurnGenerateResponse = async (
     mgr: GuardableAgentManager,
@@ -1992,7 +2193,7 @@ export function installZeroEgressPersonaGuard(
     message: unknown,
   ): Promise<unknown> => {
     turn.px = true;
-    const bridge = managerPrivacyBridges.get(mgr);
+    const bridge = getBridge(mgr);
     // Reject dispatch if the persona's manager/bridge was replaced mid-turn so a cancelled turn on
     // the original manager can never dispatch through a replacement manager whose counters match (Codex R71 P1 #2).
     if (turn.br && bridge !== turn.br) {
@@ -2038,7 +2239,7 @@ export function installZeroEgressPersonaGuard(
 
   const markLocalTurn = (chatKey: string | undefined, mgr: GuardableAgentManager | undefined, msgId?: string): void => {
     store.markLocalChat(chatKey, msgId ? [msgId] : []);
-    if (mgr) managerPrivacyBridges.get(mgr)?.t();
+    getBridge(mgr)?.t();
   };
 
   type CancelSnap = ReturnType<ManagerPrivacyBridge["cs"]>;
@@ -2047,60 +2248,12 @@ export function installZeroEgressPersonaGuard(
   // Conservative check: any prior clear or generation on a replacement bridge suppresses chat rebuilds.
   const hasBridgeActivity = (s: CancelSnap): boolean => s.ce > 0 || s.cc > 0 || s.pc || s.gs > 0;
   const getModelKey = (m: GuardableAgentManager | undefined): string | undefined => {
-    const cfg = (persona._settingsModel ?? m?._settingsModel)?.getProvider?.(m?.activeProvider) as
+    const cfg = getProv(getSm(persona) ?? getSm(m), getActive(m)) as
       | { provider?: string; model?: string }
       | null
       | undefined;
     return cfg ? `${cfg.provider}:${cfg.model}` : undefined;
   };
-  const bridgeStates = new WeakMap<
-    ManagerPrivacyBridge,
-    { c: number; i: Set<string>; o: WeakSet<object>; s: boolean }
-  >();
-  const markClearedMsgs = (
-    st: { i: Set<string>; o: WeakSet<object> },
-    msgs: readonly GuardableChatMessage[],
-  ): void => {
-    for (const m of msgs) {
-      if (isNonEmptyStr(m.id)) st.i.add(m.id);
-      if (isObj(m)) st.o.add(m);
-    }
-  };
-  const getBridgeState = (b: ManagerPrivacyBridge) => {
-    let st = bridgeStates.get(b);
-    if (!st) {
-      st = { c: 0, i: new Set<string>(), o: new WeakSet<object>(), s: false };
-      bridgeStates.set(b, st);
-      b.oc(() => {
-        const liveCe = b.cs().ce;
-        if (liveCe > st!.c) {
-          st!.c = liveCe;
-          markClearedMsgs(st!, getModel()?.messages ?? []);
-        }
-      });
-    }
-    return st;
-  };
-  const syncBridgeClearState = (
-    b: ManagerPrivacyBridge | undefined,
-    upToMessageId?: string,
-  ) => {
-    if (!b) return undefined;
-    const st = getBridgeState(b);
-    const liveCe = b.cs().ce;
-    if (liveCe > st.c) {
-      st.c = liveCe;
-      const msgs = getModel()?.messages ?? [];
-      const idx = isStr(upToMessageId) ? msgs.findIndex((m) => m.id === upToMessageId) : -1;
-      markClearedMsgs(st, idx === -1 ? msgs : msgs.slice(0, idx));
-    }
-    return st;
-  };
-  const initMgr = getAgent();
-  if (initMgr) {
-    const initB = managerPrivacyBridges.get(initMgr);
-    if (initB) getBridgeState(initB);
-  }
   const isTurnDispatched = (t: LocalTurnGuardContext): boolean => t.ds || Boolean(t.chk?.());
   const cancelledPromptIds = new Set<string>();
   const pendingEntryTurns = new Set<{
@@ -2141,13 +2294,12 @@ export function installZeroEgressPersonaGuard(
   let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean }) | undefined;
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
-    const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
-    if (targetBridge !== pendingRebuild.b) {
+    if (getBridge(targetMgr) !== pendingRebuild.b) {
       pendingRebuild = undefined;
       return;
     }
     const live = pendingRebuild.b.cs();
-    if (live.hd || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
+    if (live.ad || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
       pendingRebuild = undefined;
       return;
     }
@@ -2156,6 +2308,7 @@ export function installZeroEgressPersonaGuard(
       pendingRebuild = undefined;
     }
   };
+  let syncHistoryDepth = 0;
   const origSyncHistory = persona._syncHistory;
   const hasSyncHistory = isFn(origSyncHistory);
   if (hasSyncHistory) {
@@ -2164,17 +2317,15 @@ export function installZeroEgressPersonaGuard(
       messageId: string,
     ) {
       const mgr = getAgent();
-      const b = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      const b = getBridge(mgr);
       syncBridgeClearState(b, messageId);
       if (b) {
         const st = getBridgeState(b);
         const live = b.cs();
-        // Protect live direct-generation history (not present in `model.messages`) at `_syncHistory`
-        // entry — AFTER `busyChanged(true)` and provider switches — while per-bridge `clearedIds`
-        // preserves post-clear Local context across model switches (Codex R75 P1 & P2).
-        if (live.hd) {
-          const mk = getModelKey(mgr);
-          if (mk) persona._currentModelKey = mk;
+        // Only skip `_syncHistory` while a direct generation is actively in-flight (`live.ad`)
+        // so we never abort it; completed direct entries are merged on auto-sync without
+        // blocking explicit `rebuildHistory()` or Local context recovery (Codex R76 P1/P2).
+        if (live.ad) {
           pendingRebuild = undefined;
           st.s = true;
           return;
@@ -2185,7 +2336,18 @@ export function installZeroEgressPersonaGuard(
         st.s = true;
       }
       resetSyncKeyIfStopped(mgr);
-      return await origSyncHistory.call(this, messageId);
+      syncHistoryDepth += 1;
+      try {
+        return await origSyncHistory.call(this, messageId);
+      } finally {
+        syncHistoryDepth -= 1;
+        // When stale `persona._settingsModel` cannot resolve `mgr.activeProvider` (e.g. distinct-ID
+        // swap to R2), upstream `_syncHistory` returns early leaving `_currentModelKey` stale on
+        // the prior provider (e.g. Local), which would skip rebuilding on return (Codex R76 P2 #2).
+        if (getModelKey(getAgent()) === undefined) {
+          persona._currentModelKey = undefined;
+        }
+      }
     };
   }
 
@@ -2208,18 +2370,18 @@ export function installZeroEgressPersonaGuard(
       const chatKey = getChatKey();
       const mgr = getAgent();
       attachImplicitResolver(mgr);
-      const entryBridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      const entryBridge = getBridge(mgr);
       const cancelAtEntry = entryBridge?.cs();
       const markCancelled = (): void => {
         if (messageId) cancelledPromptIds.add(messageId);
       };
-      const settingsForLookup = mgr?._settingsModel ?? this._settingsModel;
+      const settingsForLookup = getSm(mgr) ?? getSm(this);
       const hasProviderLookup = isFn(settingsForLookup?.getProvider);
       const hasExplicitProviderArg = isNonEmptyStr(provider);
       // Match Jupyternaut `_respond()` (`persona.js:119-123`): `setActiveProvider(provider)` is ONLY
       // called when `provider` resolves AND differs from `this._agent.activeProvider`.
       const hasValidExplicitProvider = Boolean(
-        hasExplicitProviderArg && settingsForLookup?.getProvider?.(provider),
+        hasExplicitProviderArg && getProv(settingsForLookup, provider),
       );
       if (hasExplicitProviderArg && hasProviderLookup && !hasValidExplicitProvider) {
         // Explicit message selection (`metadata.model.id`) no longer resolves (deleted Remote or
@@ -2258,15 +2420,16 @@ export function installZeroEgressPersonaGuard(
         hasValidExplicitProvider && !isUntrustedStickyRemotePick ? provider : undefined;
       let forwardedProviderArg: string | undefined = targetProvider;
       const mgrPin = (mgr as { _activeProvider?: unknown } | undefined)?._activeProvider;
+      const mgrActive = getActive(mgr);
       const needsSameIdRemoteOptIn = Boolean(
         targetProvider &&
           !pickIsLocal &&
           mgrPin === "" &&
           mgr &&
-          mgr.activeProvider === targetProvider &&
+          mgrActive === targetProvider &&
           isLocalBound(mgr),
       );
-      const needsDifferingSwitch = Boolean(targetProvider && mgr?.activeProvider !== targetProvider);
+      const needsDifferingSwitch = Boolean(targetProvider && mgrActive !== targetProvider);
       let willSwitchProvider = needsDifferingSwitch || needsSameIdRemoteOptIn;
       // Capture Local / Remote origin BEFORE awaiting any switch so:
       // - an unpicked Local prompt stays Local across delayed attachments & overlapping switches (Codex R54 P0-1 & R55 P0-2),
@@ -2279,13 +2442,13 @@ export function installZeroEgressPersonaGuard(
       const endpointKeyFor = (id: unknown): string | undefined =>
         getRemoteEndpointKey({ _settingsModel: settingsForLookup }, id);
       const intendedRemoteKeyAtEntry = !entryStartedLocal
-        ? endpointKeyFor(targetProvider ?? mgr?.activeProvider)
+        ? endpointKeyFor(targetProvider ?? mgrActive)
         : undefined;
       // Reject an unresolved non-Local submission immediately so async attachment reads never
       // adopt a different provider switched in mid-flight (Codex R60 P1 #2).
       if (!entryStartedLocal && hasProviderLookup && !intendedRemoteKeyAtEntry) {
         markCancelled();
-        emitAgentError(mgr, isNonEmptyStr(mgr?.activeProvider) ? PROVIDER_SWITCHED_MSG : NO_PROVIDER_MSG);
+        emitAgentError(mgr, isNonEmptyStr(mgrActive) ? PROVIDER_SWITCHED_MSG : NO_PROVIDER_MSG);
         return;
       }
 
@@ -2299,7 +2462,7 @@ export function installZeroEgressPersonaGuard(
         if (
           intendedRemoteKeyAtEntry &&
           !isMgrLocal(mgr) &&
-          endpointKeyFor(mgr?.activeProvider) !== intendedRemoteKeyAtEntry
+          endpointKeyFor(getActive(mgr)) !== intendedRemoteKeyAtEntry
         ) {
           markCancelled();
           emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
@@ -2340,7 +2503,7 @@ export function installZeroEgressPersonaGuard(
           if (checkSwitchedAway()) return;
         } else if (
           pendingSwitch &&
-          mgr?.activeProvider === pendingSwitch.id &&
+          getActive(mgr) === pendingSwitch.id &&
           (!targetProvider || targetProvider === pendingSwitch.id)
         ) {
           // Coordinate overlapping matching/unpicked prompts with an in-flight switch (both same-ID
@@ -2358,10 +2521,11 @@ export function installZeroEgressPersonaGuard(
         if (entryPendingRec) pendingEntryTurns.delete(entryPendingRec);
       }
 
+      const selfSm = getSm(this);
       const effectiveProviderId =
-        forwardedProviderArg && this._settingsModel?.getProvider?.(forwardedProviderArg)
+        forwardedProviderArg && getProv(selfSm, forwardedProviderArg)
           ? forwardedProviderArg
-          : mgr?.activeProvider;
+          : getActive(mgr);
       const startAgentLocal = isAgentStrictlyLocal(mgr);
       const isLocal =
         entryStartedLocal ||
@@ -2373,12 +2537,13 @@ export function installZeroEgressPersonaGuard(
       const intendedRemoteKey = !isLocal
         ? (intendedRemoteKeyAtEntry ?? endpointKeyFor(effectiveProviderId))
         : undefined;
+      const mgrCfgPid = getCfg(mgr)?.providerInfo?.id;
       const isConfirmedRemote =
         !isLocal &&
         (isKnownRemoteProviderConfigId(effectiveProviderId) ||
-          (!this._settingsModel?.getProvider &&
-            Boolean(mgr?._agentConfig?.providerInfo?.id) &&
-            mgr?._agentConfig?.providerInfo?.id !== LOCAL_ID &&
+          (!selfSm?.getProvider &&
+            Boolean(mgrCfgPid) &&
+            mgrCfgPid !== LOCAL_ID &&
             !startAgentLocal));
 
       if (messageId) {
@@ -2388,11 +2553,7 @@ export function installZeroEgressPersonaGuard(
       // Check early cancellation (or mid-switch manager swap) BEFORE registering
       // `inFlightRemotePromptIds` so cancelled turns never leave stale in-flight IDs (Codex R67 P3 & R71 P1 #2).
       const liveCancel = entryBridge?.cs();
-      const curMgrBeforeRun = getAgent();
-      const swappedBeforeRun = Boolean(
-        entryBridge &&
-          (!curMgrBeforeRun || managerPrivacyBridges.get(curMgrBeforeRun) !== entryBridge),
-      );
+      const swappedBeforeRun = Boolean(entryBridge && getBridge(getAgent()) !== entryBridge);
       if (
         swappedBeforeRun ||
         (cancelAtEntry &&
@@ -2414,13 +2575,13 @@ export function installZeroEgressPersonaGuard(
 
       syncReopenedLocalTaint();
       const beforeIds = new Set(
-        (getModel()?.messages ?? []).map((m) => m.id).filter((id): id is string => isStr(id)),
+        getMsgs().map((m) => m.id).filter((id): id is string => isStr(id)),
       );
 
       let preGenBotIds = new Set<string>();
       const turnBotReplies: GuardableChatMessage[] = [];
       const captureTurnBotReplies = (baselineIds: ReadonlySet<string>) => {
-        for (const m of getModel()?.messages ?? []) {
+        for (const m of getMsgs()) {
           if (!isNonEmptyStr(m.id)) continue;
           if (m.sender?.bot !== true) continue;
           if (baselineIds.has(m.id) || claimedBotIds.has(m.id) || knownPromptIds.has(m.id)) continue;
@@ -2444,7 +2605,7 @@ export function installZeroEgressPersonaGuard(
         px: false,
         onS: () => {
           preGenBotIds = new Set(
-            (getModel()?.messages ?? [])
+            getMsgs()
               .filter((m) => m.sender?.bot === true && isStr(m.id))
               .map((m) => m.id as string),
           );
@@ -2465,9 +2626,7 @@ export function installZeroEgressPersonaGuard(
         activeTurns.delete(turn);
         const endMgr = getAgent();
         const endCancel = entryBridge?.cs();
-        const swappedBridgeAtEnd = Boolean(
-          entryBridge && (!endMgr || managerPrivacyBridges.get(endMgr) !== entryBridge),
-        );
+        const swappedBridgeAtEnd = Boolean(entryBridge && getBridge(endMgr) !== entryBridge);
         if (messageId) {
           inFlightRemotePromptIds.delete(messageId);
           // Exclude any undispatched turn (including pre-dispatch `beforeCheck()` aborts where
@@ -2537,10 +2696,11 @@ export function installZeroEgressPersonaGuard(
       messages?: readonly GuardableChatMessage[],
     ) {
       const myRebuildSeq = ++rebuildHistorySeq;
+      const isAutoSync = syncHistoryDepth > 0;
       const snap = syncReopenedLocalTaint();
-      const source = messages ?? getModel()?.messages ?? [];
+      const source = messages ?? getMsgs();
       const mgr = getAgent();
-      const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      const bridge = getBridge(mgr);
       const cancelAtStart = bridge?.cs();
       pendingRebuild =
         bridge && cancelAtStart
@@ -2555,7 +2715,7 @@ export function installZeroEgressPersonaGuard(
       // (Codex R71 P1/P2 & Opus R71 Nit 1/2).
       const wrapHistoryProxy = (self: GuardablePersona, trustedRemote: boolean): GuardablePersona =>
         wrapPersonaAgentMethod(self, "setHistory", (targetMgr) => (msgs) => {
-          const b = managerPrivacyBridges.get(targetMgr);
+          const b = getBridge(targetMgr);
           const superseded = myRebuildSeq !== rebuildHistorySeq;
           const swappedBridge = Boolean(cancelAtStart && b !== bridge);
           const live = b && b === bridge ? b.cs() : undefined;
@@ -2563,7 +2723,7 @@ export function installZeroEgressPersonaGuard(
             cancelAtStart?.pc || live?.pc || (cancelAtStart && live && wasCleared(cancelAtStart, live)),
           );
           const genIntervened = Boolean(
-            cancelAtStart && live && (live.gs !== cancelAtStart.gs || live.hd),
+            cancelAtStart && live && (live.gs !== cancelAtStart.gs || live.ad),
           );
           if (superseded || cleared || genIntervened) {
             if (pendingRebuild?.seq === myRebuildSeq) pendingRebuild = undefined;
@@ -2587,8 +2747,8 @@ export function installZeroEgressPersonaGuard(
             return;
           }
           pendingRebuild = undefined;
-          if (trustedRemote && b) {
-            b.ct(msgs);
+          if (b) {
+            b.ct(msgs, trustedRemote, isAutoSync);
             return;
           }
           return targetMgr.setHistory?.(msgs);
@@ -2618,7 +2778,7 @@ export function installZeroEgressPersonaGuard(
         if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r) {
           const live = pendingRebuild.b.cs();
           if (
-            !live.hd &&
+            !live.ad &&
             !wasCleared(pendingRebuild, live) &&
             live.gs === pendingRebuild.gs &&
             live.ss !== pendingRebuild.ss
@@ -2683,7 +2843,7 @@ export function installZeroEgressFactoryGuard(
   ): void => {
     const pin = (manager as { _activeProvider?: unknown })._activeProvider;
     const hasPin = isNonEmptyStr(pin);
-    const effectiveId = hasPin ? pin : manager.activeProvider;
+    const effectiveId = hasPin ? pin : getActive(manager);
     if (!isNonEmptyStr(effectiveId)) return;
     const firstMatch = isArr(providersList)
       ? providersList.find((p) => p?.id === effectiveId)
@@ -2694,7 +2854,7 @@ export function installZeroEgressFactoryGuard(
     const isCurrentlyLocal =
       firstMatch !== undefined
         ? firstMatch.provider === LOCAL_ID
-        : fallbackAgentConfig && manager._agentConfig?.providerInfo?.id === LOCAL_ID;
+        : fallbackAgentConfig && getCfg(manager)?.providerInfo?.id === LOCAL_ID;
     if (isCurrentlyLocal) {
       if (hasPin) {
         markImplicitLocalManagerProvider(manager, pin);
