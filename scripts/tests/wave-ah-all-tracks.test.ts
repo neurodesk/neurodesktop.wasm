@@ -29242,6 +29242,419 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           fx.dispose();
         }
       }
+
+      // R79-A (Codex R78 P2 #1, P2 #2, P3 & Opus R78 P2):
+      // (a) Concurrent direct and Persona streams released simultaneously (BOTH release orders:
+      //     `directFirst` and `personaFirst`) MUST bind `_agentEvent.emit` to the originating
+      //     generation so provider-switch rebuild neither duplicates the direct reply nor drops
+      //     the Persona reply!
+      // (b) Delayed `sendMessage` for a completed direct generation arriving AFTER a subsequent
+      //     Persona turn (`T1 -> Direct -> T2 -> delayed Direct bot -> T3 on R2`) MUST preserve
+      //     chronological order `T1 -> Direct -> T2 -> T3`!
+      // (c) External `mgr.setActiveProvider("R1")` + return to Local `n2` (with and without an
+      //     intervening Remote direct turn) MUST invalidate `_currentModelKey` on strip and
+      //     recover `Local n1` on `n2`!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R1", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            { id: "R2", name: "Remote2", provider: "openai", model: "model-r2", apiKey: "sk-2" },
+          ],
+          defaultProvider: "R1",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        const simplifyPrompt = (prompt: unknown): Array<{ role: string; text: string }> =>
+          (Array.isArray(prompt) ? prompt : [])
+            .filter((p: { role?: string }) => p.role === "user" || p.role === "assistant")
+            .map((p: { role: string; content: unknown }) => ({
+              role: p.role,
+              text:
+                typeof p.content === "string"
+                  ? p.content
+                  : Array.isArray(p.content)
+                    ? p.content.map((c: { text?: string }) => c.text ?? "").join("")
+                    : String(p.content ?? ""),
+            }));
+
+        const makeStream = (replyText: string, gate?: Promise<void>) => ({
+          stream: new ReadableStream({
+            async start(controller) {
+              if (gate) await gate;
+              controller.enqueue({ type: "text-start", id: "t1" });
+              controller.enqueue({ type: "text-delta", id: "t1", delta: replyText });
+              controller.enqueue({ type: "text-end", id: "t1" });
+              controller.enqueue({
+                type: "finish",
+                finishReason: "stop",
+                usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+              });
+              controller.close();
+            },
+          }),
+        });
+
+        // Part (a) — Codex R78 P2 #1: concurrent direct + Persona streams in BOTH release orders
+        for (const order of ["directFirst", "personaFirst"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            agentEvent: { connect: (fn: unknown, thisArg?: unknown) => void };
+            initializeAgent: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const directEntered = createDeferred();
+          const personaEntered = createDeferred();
+          const releaseBoth = createDeferred();
+          const capturedPrompts: Array<Array<{ role: string; text: string }>> = [];
+          const origCreate = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreate(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              mdl.doStream = async (opts) => {
+                const simple = simplifyPrompt(opts?.prompt);
+                capturedPrompts.push(simple);
+                const lastText = simple[simple.length - 1]?.text ?? "";
+                if (lastText.includes("R79A_DIRECT_PROMPT")) {
+                  directEntered.resolve();
+                  return makeStream("R79A_DIRECT_REPLY", releaseBoth.promise);
+                }
+                if (lastText.includes("R79A_PERSONA_PROMPT")) {
+                  personaEntered.resolve();
+                  return makeStream("R79A_PERSONA_REPLY", releaseBoth.promise);
+                }
+                return makeStream("R79A_R2_REPLY");
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const store = new LocalChatPrivacyStore();
+          const chatMessages: Array<{
+            id: string;
+            body: string;
+            sender: { bot: boolean };
+            content?: { body: string };
+            update?: (patch: { body: string }) => void;
+          }> = [];
+          let botSeq = 0;
+          const chatModel = {
+            id: `r79a-${order}`,
+            messages: chatMessages,
+            messagesUpdated: { connect: () => {}, disconnect: () => {} },
+            updateWriters: () => {},
+            updateMessage: (msgId: string, next: { body: string }) => {
+              const t = chatMessages.find((m) => m.id === msgId);
+              if (t) {
+                t.body = next.body;
+                t.content = { body: next.body };
+              }
+            },
+            sendMessage: async (msg: { body: string }) => {
+              const bid = `r79a-bot-${order}-${++botSeq}`;
+              chatMessages.push({
+                id: bid,
+                body: msg.body,
+                sender: { bot: true },
+                content: { body: msg.body },
+                update(patch) {
+                  this.body = patch.body;
+                  this.content = { body: patch.body };
+                },
+              });
+              return bid;
+            },
+          };
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: { findWidget: () => undefined, services: { contents: { get: async () => ({ content: "" }) } } },
+            _model: chatModel,
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut", bot: true },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: "openai:model-r1" as string | undefined,
+            _eventBuffer: new Map(),
+            _streamingMessage: new Map(),
+            _toolEventBuffer: new Map(),
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          mgr.agentEvent.connect(realPersona._onAgentEvent, realPersona);
+
+          const uPersona = { id: `r79a-u-${order}`, body: "R79A_PERSONA_PROMPT", sender: { bot: false } };
+          let pDirect: Promise<void>;
+          let pPersona: Promise<void>;
+          if (order === "directFirst") {
+            pDirect = mgr.generateResponse("R79A_DIRECT_PROMPT");
+            await directEntered.promise;
+            chatMessages.push(uPersona);
+            pPersona = realPersona._respond(uPersona.id, uPersona.body);
+            await personaEntered.promise;
+          } else {
+            chatMessages.push(uPersona);
+            pPersona = realPersona._respond(uPersona.id, uPersona.body);
+            await personaEntered.promise;
+            pDirect = mgr.generateResponse("R79A_DIRECT_PROMPT");
+            await directEntered.promise;
+          }
+          // Release both streams simultaneously!
+          releaseBoth.resolve();
+          await Promise.all([pDirect, pPersona]);
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+
+          // Switch to R2 -> triggers _syncHistory -> _rebuildHistory
+          const uNext = { id: `r79a-r2-${order}`, body: "R79A_R2_NEXT", sender: { bot: false } };
+          chatMessages.push(uNext);
+          await realPersona._respond(uNext.id, uNext.body, undefined, "R2");
+
+          const r2Prompt = capturedPrompts[capturedPrompts.length - 1] ?? [];
+          const directReplyCount = r2Prompt.filter(
+            (m) => m.role === "assistant" && m.text === "R79A_DIRECT_REPLY",
+          ).length;
+          const personaReplyCount = r2Prompt.filter(
+            (m) => m.role === "assistant" && m.text === "R79A_PERSONA_REPLY",
+          ).length;
+          assert.equal(
+            directReplyCount,
+            1,
+            `R79-A (a, ${order}): direct assistant reply MUST appear exactly once (got ${directReplyCount})`,
+          );
+          assert.equal(
+            personaReplyCount,
+            1,
+            `R79-A (a, ${order}): Persona assistant reply MUST appear exactly once (got ${personaReplyCount})`,
+          );
+          assert.ok(
+            r2Prompt.some((m) => m.role === "user" && m.text === "R79A_DIRECT_PROMPT"),
+            `R79-A (a, ${order}): direct user prompt preserved`,
+          );
+          assert.ok(
+            r2Prompt.some((m) => m.role === "user" && m.text === "R79A_PERSONA_PROMPT"),
+            `R79-A (a, ${order}): Persona user prompt preserved`,
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Codex R78 P2 #2: delayed `sendMessage` for completed direct generation arriving AFTER T2
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            agentEvent: { connect: (fn: unknown, thisArg?: unknown) => void };
+            initializeAgent: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const capturedPrompts: Array<Array<{ role: string; text: string }>> = [];
+          const origCreate = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreate(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              mdl.doStream = async (opts) => {
+                const simple = simplifyPrompt(opts?.prompt);
+                capturedPrompts.push(simple);
+                const lastText = simple[simple.length - 1]?.text ?? "";
+                if (lastText === "R79B_T1") return makeStream("R79B_T1_REPLY");
+                if (lastText === "R79B_DIRECT") return makeStream("R79B_DIRECT_REPLY");
+                if (lastText === "R79B_T2") return makeStream("R79B_T2_REPLY");
+                return makeStream("R79B_T3_REPLY");
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const store = new LocalChatPrivacyStore();
+          const chatMessages: Array<{
+            id: string;
+            body: string;
+            sender: { bot: boolean };
+            content?: { body: string };
+            update?: (patch: { body: string }) => void;
+          }> = [];
+          const delayDirectSend = createDeferred();
+          let botSeq = 0;
+          const chatModel = {
+            id: "r79b-delayed-direct",
+            messages: chatMessages,
+            messagesUpdated: { connect: () => {}, disconnect: () => {} },
+            updateWriters: () => {},
+            updateMessage: (msgId: string, next: { body: string }) => {
+              const t = chatMessages.find((m) => m.id === msgId);
+              if (t) {
+                t.body = next.body;
+                t.content = { body: next.body };
+              }
+            },
+            sendMessage: async (msg: { body: string }) => {
+              const seq = ++botSeq;
+              const bid = `r79b-bot-${seq}`;
+              // Delay the 2nd bot insertion (Direct's reply) until AFTER T2 completes!
+              if (seq === 2) {
+                await delayDirectSend.promise;
+              }
+              chatMessages.push({
+                id: bid,
+                body: msg.body,
+                sender: { bot: true },
+                content: { body: msg.body },
+                update(patch) {
+                  this.body = patch.body;
+                  this.content = { body: patch.body };
+                },
+              });
+              return bid;
+            },
+          };
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: { findWidget: () => undefined, services: { contents: { get: async () => ({ content: "" }) } } },
+            _model: chatModel,
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut", bot: true },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+            _eventBuffer: new Map(),
+            _streamingMessage: new Map(),
+            _toolEventBuffer: new Map(),
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          mgr.agentEvent.connect(realPersona._onAgentEvent, realPersona);
+
+          // T1 -> Direct (completed, sendMessage delayed) -> T2 -> delayed Direct bot arrives -> T3 on R2
+          const t1 = { id: "r79b-t1", body: "R79B_T1", sender: { bot: false } };
+          chatMessages.push(t1);
+          await realPersona._respond(t1.id, t1.body);
+          for (let i = 0; i < 6; i++) await Promise.resolve();
+
+          await mgr.generateResponse("R79B_DIRECT");
+
+          const t2 = { id: "r79b-t2", body: "R79B_T2", sender: { bot: false } };
+          chatMessages.push(t2);
+          await realPersona._respond(t2.id, t2.body);
+          for (let i = 0; i < 6; i++) await Promise.resolve();
+
+          // Now release delayed Direct sendMessage so Direct's bot message lands AFTER T2 in model.messages!
+          delayDirectSend.resolve();
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+          assert.equal(
+            chatMessages[chatMessages.length - 1]?.body,
+            "R79B_DIRECT_REPLY",
+            "R79-A (b): delayed Direct bot reply arrived AFTER T2 in model.messages",
+          );
+
+          const t3 = { id: "r79b-t3", body: "R79B_T3", sender: { bot: false } };
+          chatMessages.push(t3);
+          await realPersona._respond(t3.id, t3.body, undefined, "R2");
+
+          assert.deepEqual(
+            capturedPrompts[capturedPrompts.length - 1],
+            [
+              { role: "user", text: "R79B_T1" },
+              { role: "assistant", text: "R79B_T1_REPLY" },
+              { role: "user", text: "R79B_DIRECT" },
+              { role: "assistant", text: "R79B_DIRECT_REPLY" },
+              { role: "user", text: "R79B_T2" },
+              { role: "assistant", text: "R79B_T2_REPLY" },
+              { role: "user", text: "R79B_T3" },
+            ],
+            "R79-A (b): delayed bot delivery MUST preserve chronological order T1 -> Direct -> T2 -> T3",
+          );
+          fx.dispose();
+        }
+
+        // Part (c) — Opus R78 P2: external `mgr.setActiveProvider("R1")` + return to Local recovers `Local n1`
+        for (const withRemoteDirect of [false, true] as const) {
+          const localDefaultRaw = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R1", name: "Remote1", provider: "openai", model: "model-r1", apiKey: "sk-1" },
+            ],
+            defaultProvider: "L",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const fx = await createRealFixture({ initialRaw: localDefaultRaw });
+          const mgr = fx.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ isLocal: boolean; body: string }> = [];
+          const origCreate = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreate(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ isLocal: id === BROWSER_LOCAL_PROVIDER_ID, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const store = new LocalChatPrivacyStore();
+          const n1 = { id: `r79c-n1-${withRemoteDirect}`, body: "R79C_LOCAL_N1", sender: { bot: false } };
+          const n2 = { id: `r79c-n2-${withRemoteDirect}`, body: "R79C_LOCAL_N2", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean } }> = [n1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: { findWidget: () => undefined, services: { contents: { get: async () => ({ content: "" }) } } },
+            _model: { id: `r79c-${withRemoteDirect}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          await realPersona._respond(n1.id, n1.body, undefined, "L");
+          // Switch to Remote OUTSIDE Persona (strips Local history in place):
+          await mgr.setActiveProvider("R1");
+          if (withRemoteDirect) {
+            await mgr.generateResponse("R79C_REMOTE_DIRECT");
+            const remHit = hits[hits.length - 1];
+            assert.equal(remHit.isLocal, false);
+            assert.equal(
+              remHit.body.includes("R79C_LOCAL_N1"),
+              false,
+              "R79-A (c, withRemoteDirect): Remote direct turn never receives Local n1",
+            );
+          }
+
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          const localN2Hit = hits[hits.length - 1];
+          assert.equal(localN2Hit.isLocal, true, `R79-A (c, direct=${withRemoteDirect}): n2 dispatched on Local`);
+          assert.ok(
+            localN2Hit.body.includes("R79C_LOCAL_N1"),
+            `R79-A (c, direct=${withRemoteDirect}): returning to Local after external Remote switch MUST recover Local n1`,
+          );
+          if (withRemoteDirect) {
+            assert.ok(
+              localN2Hit.body.includes("R79C_REMOTE_DIRECT"),
+              "R79-A (c, direct=true): Local n2 also preserves intervening Remote direct turn",
+            );
+          }
+          fx.dispose();
+        }
+      }
     },
   );
 });

@@ -212,7 +212,7 @@ interface ManagerPrivacyBridge {
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
   eo: (eventKey: string) => { l: boolean; ce: number; ds?: number } | undefined;
-  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; ad: boolean };
+  cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; ad: boolean; hs: number };
   oc: (fn: () => void) => () => void;
 }
 
@@ -458,6 +458,7 @@ export function installZeroEgressAgentManagerGuard(
   let clearInternalStopDepth = 0;
   let externalStopSeq = 0;
   let generationActivitySeq = 0;
+  let historyStripSeq = 0;
   let nextDirectSeq = 0;
   const directHistoryEntries = new WeakMap<object, number>();
   let pendingClearPromise: Promise<void> | undefined;
@@ -471,7 +472,7 @@ export function installZeroEgressAgentManagerGuard(
   const activeGenerations: ActiveGeneration[] = [];
   let liveLocalStreams = 0;
   let lastYieldedStreamIsLocal: boolean | undefined = undefined;
-  let lastYieldedStreamDirectSeq: number | undefined = undefined;
+  let activeEmitGen: ActiveGeneration | undefined = undefined;
   const eventOrigins = new Map<string, { l: boolean; ce: number; ds?: number }>();
   const recordEventOrigin = (key: string, isLocal: boolean, ds?: number): void => {
     const eventCe = pendingClearPromise ? clearHistoryEpoch - 1 : clearHistoryEpoch;
@@ -617,7 +618,11 @@ export function installZeroEgressAgentManagerGuard(
   // and would abort an active remote controller!), keeping post-switch remote messages intact.
   const stripLocalHistoryInPlace = (): void => {
     if (!localHistoryTainted || !isArr(manager._history)) return;
-    manager._history = manager._history.filter(isRemoteOnlyEntry);
+    const next = manager._history.filter(isRemoteOnlyEntry);
+    if (next.length !== manager._history.length) {
+      manager._history = next;
+      historyStripSeq += 1;
+    }
   };
 
   const tagHistoryEntries = (asLocal: boolean): void => {
@@ -650,16 +655,18 @@ export function installZeroEgressAgentManagerGuard(
       // the yielding stream so rebuilding `_agentConfig` for local mid-stream does not misclassify
       // a lone remote stream's reply!
       const originIsLocal =
-        liveLocalStreams > 0 ||
-        (lastYieldedStreamIsLocal !== undefined
-          ? lastYieldedStreamIsLocal
-          : activeTurnStartedLocal ||
-            activeGenerateTurns.some((t) => t.loc || t.hit) ||
-            isCurrentAgentStrictlyLocal());
+        activeEmitGen !== undefined
+          ? activeEmitGen.loc || liveLocalStreams > 0
+          : liveLocalStreams > 0 ||
+            (lastYieldedStreamIsLocal !== undefined
+              ? lastYieldedStreamIsLocal
+              : activeTurnStartedLocal ||
+                activeGenerateTurns.some((t) => t.loc || t.hit) ||
+                isCurrentAgentStrictlyLocal());
       const liveDirect = activeGenerations.filter((g) => !g.t && g.ce === clearHistoryEpoch);
       const originDirectSeq =
-        lastYieldedStreamDirectSeq !== undefined
-          ? lastYieldedStreamDirectSeq
+        activeEmitGen !== undefined
+          ? activeEmitGen.ds
           : liveDirect.length === 1 && activeGenerateTurns.length === 0
             ? liveDirect[0].ds
             : undefined;
@@ -856,6 +863,7 @@ export function installZeroEgressAgentManagerGuard(
       pc: Boolean(pendingClearPromise),
       gs: generationActivitySeq,
       ad: activeGenerations.some((g) => !g.t && g.ce === clearHistoryEpoch),
+      hs: historyStripSeq,
     }),
     oc: (fn: () => void) => {
       clearListeners.add(fn);
@@ -964,8 +972,6 @@ export function installZeroEgressAgentManagerGuard(
       const owner = isFirstStep
         ? (directGen ?? matchedGens.find((g) => !g.s) ?? matchedGens[0])
         : undefined;
-      const streamOwner = directGen ?? owner ?? (matchedGens.length === 1 ? matchedGens[0] : undefined);
-      const streamDirectSeq = streamOwner && !streamOwner.t ? streamOwner.ds : undefined;
 
       let callArgs = args;
       if (args && isArr(args.messages)) {
@@ -1167,7 +1173,6 @@ export function installZeroEgressAgentManagerGuard(
                     }
                   }
                   lastYieldedStreamIsLocal = agentSnapshot.l;
-                  lastYieldedStreamDirectSeq = streamDirectSeq;
                   yield part;
                 }
               } catch (err) {
@@ -1179,9 +1184,6 @@ export function installZeroEgressAgentManagerGuard(
                 }
                 if (lastYieldedStreamIsLocal === agentSnapshot.l) {
                   lastYieldedStreamIsLocal = undefined;
-                }
-                if (lastYieldedStreamDirectSeq === streamDirectSeq) {
-                  lastYieldedStreamDirectSeq = undefined;
                 }
               }
             },
@@ -1586,11 +1588,43 @@ export function installZeroEgressAgentManagerGuard(
         }
         genCtrl = null;
       };
+      const wrapEv = (ev: GuardableAgentManager["_agentEvent"]) =>
+        ev && isFn(ev.emit)
+          ? wrapMethod(ev, "emit", (event) => {
+              const prev = activeEmitGen;
+              activeEmitGen = gen;
+              try {
+                return ev.emit!(event);
+              } finally {
+                activeEmitGen = prev;
+              }
+            })
+          : ev;
+      // Preserve `this === evProxy` across `_processStreamResult` and its helper methods so
+      // every `_agentEvent.emit` call binds deterministically to THIS originating `gen` even when
+      // concurrent direct and Persona streams interleave in the same microtask (Codex R78 P2 #1).
+      const evProxy = new Proxy(this, {
+        get(t, p, r) {
+          return p === "_agentEvent" ? wrapEv(t._agentEvent) : Reflect.get(t, p, r);
+        },
+        set(t, p, v, r) {
+          return Reflect.set(t, p, v, r);
+        },
+      });
       const genProxy = proxyWith(
         this,
         (target, prop) => {
           if (prop === K_CTRL) {
             return { value: genCtrl ?? (target as { _controller?: AbortController | null })._controller };
+          }
+          if (prop === "_agentEvent") {
+            return { value: wrapEv(target._agentEvent) };
+          }
+          if (prop === "_processStreamResult") {
+            const psr = (target as { _processStreamResult?: (...a: unknown[]) => unknown })._processStreamResult;
+            if (isFn(psr)) {
+              return { value: (...args: unknown[]) => psr.apply(evProxy, args) };
+            }
           }
           if (prop === "_history") {
             const h = target._history;
@@ -1726,7 +1760,6 @@ export function installZeroEgressAgentManagerGuard(
           }
           if (turnDepth === 1) {
             lastYieldedStreamIsLocal = undefined;
-            lastYieldedStreamDirectSeq = undefined;
             tagHistoryEntries(endedAsLocal);
           }
           turnDepth -= 1;
@@ -2131,21 +2164,31 @@ export function installZeroEgressPersonaGuard(
   syncReopenedLocalTaint();
   void getModel()?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
 
-  const bridgeStates = new WeakMap<
-    ManagerPrivacyBridge,
-    {
-      c: number;
-      i: Set<string>;
-      o: WeakSet<object>;
-      p: Set<string>;
-      dm: Map<string, number>;
-      da: Map<number, string | null>;
-      s: boolean;
+  type BridgeState = {
+    c: number;
+    h: number;
+    i: Set<string>;
+    o: WeakSet<object>;
+    p: Set<string>;
+    dm: Map<string, number>;
+    da: Map<number, string | null>;
+    s: boolean;
+  };
+  const bridgeStates = new WeakMap<ManagerPrivacyBridge, BridgeState>();
+  const pruneDirectMaps = (b: ManagerPrivacyBridge, st: BridgeState): void => {
+    if (st.dm.size === 0 && st.da.size === 0) return;
+    const live = b.di(false);
+    for (const [id, ds] of st.dm) {
+      if (!live.has(ds)) st.dm.delete(id);
     }
-  >();
+    for (const ds of st.da.keys()) {
+      if (!live.has(ds)) st.da.delete(ds);
+    }
+  };
   const syncBridgeClearState = (
     b: ManagerPrivacyBridge | undefined,
     upToMessageId?: string,
+    fromClear = false,
   ) => {
     if (!b) return undefined;
     const st = getBridgeState(b);
@@ -2155,6 +2198,10 @@ export function installZeroEgressPersonaGuard(
       // ONLY AFTER `getMsgs()` succeeds so a transient model-getter failure during `clearHistory()`
       // retries on the next synchronization instead of skipping the epoch (Codex R77 P1 #1).
       for (const pid of st.p) st.i.add(pid);
+      if (fromClear) {
+        st.dm.clear();
+        st.da.clear();
+      }
       const msgs = getMsgs();
       const idx = isStr(upToMessageId) ? msgs.findIndex((m) => m.id === upToMessageId) : -1;
       for (const m of idx === -1 ? msgs : msgs.slice(0, idx)) {
@@ -2170,6 +2217,7 @@ export function installZeroEgressPersonaGuard(
     if (!st) {
       st = {
         c: 0,
+        h: b.cs().hs,
         i: new Set<string>(),
         o: new WeakSet<object>(),
         p: new Set<string>(),
@@ -2181,7 +2229,7 @@ export function installZeroEgressPersonaGuard(
       if (!disposed) {
         disposeUnsubs.add(
           b.oc(() => {
-            if (!disposed) syncBridgeClearState(b);
+            if (!disposed) syncBridgeClearState(b, undefined, true);
           }),
         );
         disposeUnsubs.add(
@@ -2240,7 +2288,7 @@ export function installZeroEgressPersonaGuard(
     if (origin.br) {
       const st = getBridgeState(origin.br);
       if (cleared) st.i.add(chatMsgId);
-      if (origin.ds !== undefined) st.dm.set(chatMsgId, origin.ds);
+      else if (origin.ds !== undefined) st.dm.set(chatMsgId, origin.ds);
     }
     if (origin.l) {
       store.markLocalChat(getChatKey(), [chatMsgId]);
@@ -2461,6 +2509,13 @@ export function installZeroEgressPersonaGuard(
       if (b) {
         const st = getBridgeState(b);
         const live = b.cs();
+        // If `stripLocalHistoryInPlace` stripped Local entries during an external provider switch
+        // (outside Persona), invalidate `_currentModelKey` so returning to Local rebuilds context
+        // (Opus R78 P2).
+        if (live.hs !== st.h) {
+          st.h = live.hs;
+          persona._currentModelKey = undefined;
+        }
         // Only skip `_syncHistory` while a direct generation is actively in-flight (`live.ad`)
         // so we never abort it; invalidate `_currentModelKey` when deferring so returning to a
         // prior provider (e.g. Local) still rebuilds context once settled (Codex R77 P2 #2).
@@ -2469,6 +2524,9 @@ export function installZeroEgressPersonaGuard(
           pendingRebuild = undefined;
           st.s = true;
           return;
+        }
+        if (!live.pc) {
+          pruneDirectMaps(b, st);
         }
         if (!st.s && !hasBridgeActivity(live)) {
           persona._currentModelKey = undefined;
@@ -2878,12 +2936,13 @@ export function installZeroEgressPersonaGuard(
         directAnchors = new Map<number, number>();
         if (liveDirectIds.size > 0) {
           const deduped: GuardableChatMessage[] = [];
+          const botPosByDs = new Map<number, number>();
           const emittedAfterId = new Map<string, number>();
           let emittedIdx = 0;
           for (const m of eligibleSource) {
             const msgDs = isNonEmptyStr(m.id) ? clearedState?.dm.get(m.id) : undefined;
             if (msgDs !== undefined && liveDirectIds.has(msgDs)) {
-              if (!directAnchors.has(msgDs)) directAnchors.set(msgDs, emittedIdx);
+              if (!botPosByDs.has(msgDs)) botPosByDs.set(msgDs, emittedIdx);
               continue;
             }
             deduped.push(m);
@@ -2894,13 +2953,13 @@ export function installZeroEgressPersonaGuard(
             if (isNonEmptyStr(m.id)) emittedAfterId.set(m.id, emittedIdx);
           }
           for (const ds of liveDirectIds) {
-            if (directAnchors.has(ds)) continue;
+            let daAnchor: number | undefined;
             if (clearedState?.da.has(ds)) {
               const afterId = clearedState.da.get(ds);
               if (afterId === null) {
-                directAnchors.set(ds, 0);
+                daAnchor = 0;
               } else if (afterId !== undefined && emittedAfterId.has(afterId)) {
-                directAnchors.set(ds, emittedAfterId.get(afterId)!);
+                daAnchor = emittedAfterId.get(afterId)!;
               } else if (afterId !== undefined) {
                 const srcIdx = source.findIndex((m) => m.id === afterId);
                 if (srcIdx >= 0) {
@@ -2912,14 +2971,20 @@ export function installZeroEgressPersonaGuard(
                       break;
                     }
                   }
-                  directAnchors.set(ds, anchor);
-                } else {
-                  directAnchors.set(ds, emittedIdx);
+                  daAnchor = anchor;
                 }
               }
-            } else {
-              directAnchors.set(ds, emittedIdx);
             }
+            const botAnchor = botPosByDs.get(ds);
+            // Prefer the earlier of completion-time preceding-message anchor (`daAnchor`) and
+            // chat-model bot position (`botAnchor`) so delayed `sendMessage` / WebSocket delivery
+            // never moves a completed direct conversation after later turns (Codex R78 P2 #2).
+            directAnchors.set(
+              ds,
+              daAnchor !== undefined && botAnchor !== undefined
+                ? Math.min(daAnchor, botAnchor)
+                : (daAnchor ?? botAnchor ?? emittedIdx),
+            );
           }
           rebuildInput = deduped;
         }
@@ -2966,6 +3031,7 @@ export function installZeroEgressPersonaGuard(
           pendingRebuild = undefined;
           if (b) {
             b.ct(msgs, trustedRemote, directAnchors);
+            pruneDirectMaps(b, getBridgeState(b));
             return;
           }
           return targetMgr.setHistory?.(msgs);
