@@ -29296,8 +29296,20 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }),
         });
 
-        // Part (a) — Codex R78 P2 #1: concurrent direct + Persona streams in BOTH release orders
-        for (const order of ["directFirst", "personaFirst"] as const) {
+        // Part (a) — Codex R78 P2 #1, Codex R79 Nit & Opus R79 P3: concurrent direct + Persona streams
+        // with independent release gates and staggered microtask offsets (reproducing R78's race!).
+        const raceCases: Array<{
+          order: "directFirst" | "personaFirst";
+          releaseFirst: "direct" | "persona";
+          microtaskGap: number;
+        }> = [
+          { order: "directFirst", releaseFirst: "direct", microtaskGap: 1 },
+          { order: "directFirst", releaseFirst: "direct", microtaskGap: 7 },
+          { order: "directFirst", releaseFirst: "persona", microtaskGap: 9 },
+          { order: "personaFirst", releaseFirst: "persona", microtaskGap: 9 },
+          { order: "personaFirst", releaseFirst: "direct", microtaskGap: 22 },
+        ];
+        for (const { order, releaseFirst, microtaskGap } of raceCases) {
           const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
           const mgr = fx.mgr as unknown as {
             agentEvent: { connect: (fn: unknown, thisArg?: unknown) => void };
@@ -29306,7 +29318,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           };
           const directEntered = createDeferred();
           const personaEntered = createDeferred();
-          const releaseBoth = createDeferred();
+          const releaseDirect = createDeferred();
+          const releasePersona = createDeferred();
           const capturedPrompts: Array<Array<{ role: string; text: string }>> = [];
           const origCreate = fx.provReg.createChatModel!.bind(fx.provReg);
           fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
@@ -29318,11 +29331,11 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                 const lastText = simple[simple.length - 1]?.text ?? "";
                 if (lastText.includes("R79A_DIRECT_PROMPT")) {
                   directEntered.resolve();
-                  return makeStream("R79A_DIRECT_REPLY", releaseBoth.promise);
+                  return makeStream("R79A_DIRECT_REPLY", releaseDirect.promise);
                 }
                 if (lastText.includes("R79A_PERSONA_PROMPT")) {
                   personaEntered.resolve();
-                  return makeStream("R79A_PERSONA_REPLY", releaseBoth.promise);
+                  return makeStream("R79A_PERSONA_REPLY", releasePersona.promise);
                 }
                 return makeStream("R79A_R2_REPLY");
               };
@@ -29340,8 +29353,9 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             update?: (patch: { body: string }) => void;
           }> = [];
           let botSeq = 0;
+          const tag = `${order}-${releaseFirst}-${microtaskGap}`;
           const chatModel = {
-            id: `r79a-${order}`,
+            id: `r79a-${tag}`,
             messages: chatMessages,
             messagesUpdated: { connect: () => {}, disconnect: () => {} },
             updateWriters: () => {},
@@ -29353,7 +29367,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               }
             },
             sendMessage: async (msg: { body: string }) => {
-              const bid = `r79a-bot-${order}-${++botSeq}`;
+              const bid = `r79a-bot-${tag}-${++botSeq}`;
               chatMessages.push({
                 id: bid,
                 body: msg.body,
@@ -29387,7 +29401,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           );
           mgr.agentEvent.connect(realPersona._onAgentEvent, realPersona);
 
-          const uPersona = { id: `r79a-u-${order}`, body: "R79A_PERSONA_PROMPT", sender: { bot: false } };
+          const uPersona = { id: `r79a-u-${tag}`, body: "R79A_PERSONA_PROMPT", sender: { bot: false } };
           let pDirect: Promise<void>;
           let pPersona: Promise<void>;
           if (order === "directFirst") {
@@ -29403,13 +29417,21 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             pDirect = mgr.generateResponse("R79A_DIRECT_PROMPT");
             await directEntered.promise;
           }
-          // Release both streams simultaneously!
-          releaseBoth.resolve();
+          // Stagger release with independent gates across the microtask offset that triggers R78's race:
+          if (releaseFirst === "direct") {
+            releaseDirect.resolve();
+            for (let k = 0; k < microtaskGap; k++) await Promise.resolve();
+            releasePersona.resolve();
+          } else {
+            releasePersona.resolve();
+            for (let k = 0; k < microtaskGap; k++) await Promise.resolve();
+            releaseDirect.resolve();
+          }
           await Promise.all([pDirect, pPersona]);
           for (let i = 0; i < 8; i++) await Promise.resolve();
 
           // Switch to R2 -> triggers _syncHistory -> _rebuildHistory
-          const uNext = { id: `r79a-r2-${order}`, body: "R79A_R2_NEXT", sender: { bot: false } };
+          const uNext = { id: `r79a-r2-${tag}`, body: "R79A_R2_NEXT", sender: { bot: false } };
           chatMessages.push(uNext);
           await realPersona._respond(uNext.id, uNext.body, undefined, "R2");
 
@@ -29423,20 +29445,20 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           assert.equal(
             directReplyCount,
             1,
-            `R79-A (a, ${order}): direct assistant reply MUST appear exactly once (got ${directReplyCount})`,
+            `R79-A (a, ${tag}): direct assistant reply MUST appear exactly once (got ${directReplyCount})`,
           );
           assert.equal(
             personaReplyCount,
             1,
-            `R79-A (a, ${order}): Persona assistant reply MUST appear exactly once (got ${personaReplyCount})`,
+            `R79-A (a, ${tag}): Persona assistant reply MUST appear exactly once (got ${personaReplyCount})`,
           );
           assert.ok(
             r2Prompt.some((m) => m.role === "user" && m.text === "R79A_DIRECT_PROMPT"),
-            `R79-A (a, ${order}): direct user prompt preserved`,
+            `R79-A (a, ${tag}): direct user prompt preserved`,
           );
           assert.ok(
             r2Prompt.some((m) => m.role === "user" && m.text === "R79A_PERSONA_PROMPT"),
-            `R79-A (a, ${order}): Persona user prompt preserved`,
+            `R79-A (a, ${tag}): Persona user prompt preserved`,
           );
           fx.dispose();
         }
@@ -29652,6 +29674,147 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               "R79-A (c, direct=true): Local n2 also preserves intervening Remote direct turn",
             );
           }
+          fx.dispose();
+        }
+
+        // Part (d) — Codex R79 P2 (R80-A): BOTH T1 reply AND Direct reply delayed while T1 and Direct
+        // complete, then delivered in order (both directly before switch AND with T2 before Direct reply)
+        // MUST preserve `T1 -> T1_reply -> Direct -> Direct_reply` without splitting T1 from its answer!
+        for (const extraTurnBeforeDirectDelivery of [false, true] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            agentEvent: { connect: (fn: unknown, thisArg?: unknown) => void };
+            initializeAgent: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const capturedPrompts: Array<Array<{ role: string; text: string }>> = [];
+          const origCreate = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreate(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              mdl.doStream = async (opts) => {
+                const simple = simplifyPrompt(opts?.prompt);
+                capturedPrompts.push(simple);
+                const lastText = simple[simple.length - 1]?.text ?? "";
+                if (lastText === "R80_T1") return makeStream("R80_T1_REPLY");
+                if (lastText === "R80_DIRECT") return makeStream("R80_DIRECT_REPLY");
+                if (lastText === "R80_T2") return makeStream("R80_T2_REPLY");
+                return makeStream("R80_SWITCH_REPLY");
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const store = new LocalChatPrivacyStore();
+          const chatMessages: Array<{
+            id: string;
+            body: string;
+            sender: { bot: boolean };
+            content?: { body: string };
+            update?: (patch: { body: string }) => void;
+          }> = [];
+          const delayT1Send = createDeferred();
+          const delayDirectSend = createDeferred();
+          let botSeq = 0;
+          const chatModel = {
+            id: `r80a-dual-delay-${extraTurnBeforeDirectDelivery}`,
+            messages: chatMessages,
+            messagesUpdated: { connect: () => {}, disconnect: () => {} },
+            updateWriters: () => {},
+            updateMessage: (msgId: string, next: { body: string }) => {
+              const t = chatMessages.find((m) => m.id === msgId);
+              if (t) {
+                t.body = next.body;
+                t.content = { body: next.body };
+              }
+            },
+            sendMessage: async (msg: { body: string }) => {
+              const seq = ++botSeq;
+              const bid = `r80a-bot-${extraTurnBeforeDirectDelivery}-${seq}`;
+              if (seq === 1) await delayT1Send.promise;
+              if (seq === 2) await delayDirectSend.promise;
+              chatMessages.push({
+                id: bid,
+                body: msg.body,
+                sender: { bot: true },
+                content: { body: msg.body },
+                update(patch) {
+                  this.body = patch.body;
+                  this.content = { body: patch.body };
+                },
+              });
+              return bid;
+            },
+          };
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: { findWidget: () => undefined, services: { contents: { get: async () => ({ content: "" }) } } },
+            _model: chatModel,
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut", bot: true },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+            _eventBuffer: new Map(),
+            _streamingMessage: new Map(),
+            _toolEventBuffer: new Map(),
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          mgr.agentEvent.connect(realPersona._onAgentEvent, realPersona);
+
+          // Complete T1 and Direct while BOTH bot deliveries are pending:
+          const t1 = { id: `r80-t1-${extraTurnBeforeDirectDelivery}`, body: "R80_T1", sender: { bot: false } };
+          chatMessages.push(t1);
+          await realPersona._respond(t1.id, t1.body);
+          await mgr.generateResponse("R80_DIRECT");
+
+          // Deliver T1 reply first:
+          delayT1Send.resolve();
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+
+          if (extraTurnBeforeDirectDelivery) {
+            const t2 = { id: "r80-t2-mid", body: "R80_T2", sender: { bot: false } };
+            chatMessages.push(t2);
+            await realPersona._respond(t2.id, t2.body);
+            for (let i = 0; i < 6; i++) await Promise.resolve();
+          }
+
+          // Deliver Direct reply next:
+          delayDirectSend.resolve();
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+
+          // Switch to R2:
+          const tSwitch = { id: `r80-sw-${extraTurnBeforeDirectDelivery}`, body: "R80_SWITCH", sender: { bot: false } };
+          chatMessages.push(tSwitch);
+          await realPersona._respond(tSwitch.id, tSwitch.body, undefined, "R2");
+
+          const expected = extraTurnBeforeDirectDelivery
+            ? [
+                { role: "user", text: "R80_T1" },
+                { role: "assistant", text: "R80_T1_REPLY" },
+                { role: "user", text: "R80_DIRECT" },
+                { role: "assistant", text: "R80_DIRECT_REPLY" },
+                { role: "user", text: "R80_T2" },
+                { role: "assistant", text: "R80_T2_REPLY" },
+                { role: "user", text: "R80_SWITCH" },
+              ]
+            : [
+                { role: "user", text: "R80_T1" },
+                { role: "assistant", text: "R80_T1_REPLY" },
+                { role: "user", text: "R80_DIRECT" },
+                { role: "assistant", text: "R80_DIRECT_REPLY" },
+                { role: "user", text: "R80_SWITCH" },
+              ];
+          assert.deepEqual(
+            capturedPrompts[capturedPrompts.length - 1],
+            expected,
+            `R79-A (d, extraTurn=${extraTurnBeforeDirectDelivery}): dual delayed replies MUST preserve T1 -> T1_reply -> Direct -> Direct_reply`,
+          );
           fx.dispose();
         }
       }

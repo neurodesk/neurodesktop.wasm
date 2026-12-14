@@ -650,10 +650,9 @@ export function installZeroEgressAgentManagerGuard(
       this: typeof agentEventEmitter,
       event: { type: string; data?: unknown },
     ) {
-      // Fail closed whenever ANY local stream is live (so a concurrent remote iterator cannot
-      // overwrite local attribution); otherwise prefer the exact `agentSnapshot.isLocalModel` of
-      // the yielding stream so rebuilding `_agentConfig` for local mid-stream does not misclassify
-      // a lone remote stream's reply!
+      // Prefer the originating generation captured via `activeEmitGen` while still failing closed
+      // whenever ANY local stream is live (`liveLocalStreams > 0`), falling back to last-stream /
+      // turn state only for emits outside `guardedGenerateResponse`.
       const originIsLocal =
         activeEmitGen !== undefined
           ? activeEmitGen.loc || liveLocalStreams > 0
@@ -1606,9 +1605,6 @@ export function installZeroEgressAgentManagerGuard(
       const evProxy = new Proxy(this, {
         get(t, p, r) {
           return p === "_agentEvent" ? wrapEv(t._agentEvent) : Reflect.get(t, p, r);
-        },
-        set(t, p, v, r) {
-          return Reflect.set(t, p, v, r);
         },
       });
       const genProxy = proxyWith(
@@ -2936,6 +2932,7 @@ export function installZeroEgressPersonaGuard(
         directAnchors = new Map<number, number>();
         if (liveDirectIds.size > 0) {
           const deduped: GuardableChatMessage[] = [];
+          const emittedIsBot: boolean[] = [];
           const botPosByDs = new Map<number, number>();
           const emittedAfterId = new Map<string, number>();
           let emittedIdx = 0;
@@ -2948,6 +2945,7 @@ export function installZeroEgressPersonaGuard(
             deduped.push(m);
             const atts = (m as { attachments?: unknown }).attachments;
             if ((m.sender?.bot !== true && isArr(atts) && atts.length > 0) || Boolean(m.body)) {
+              emittedIsBot.push(m.sender?.bot === true);
               emittedIdx += 1;
             }
             if (isNonEmptyStr(m.id)) emittedAfterId.set(m.id, emittedIdx);
@@ -2974,6 +2972,12 @@ export function installZeroEgressPersonaGuard(
                   daAnchor = anchor;
                 }
               }
+            }
+            // Advance past any immediately following assistant replies of the preceding turn so
+            // delayed Persona + direct deliveries never split an earlier user turn from its answer
+            // (Codex R79 P2).
+            while (daAnchor !== undefined && daAnchor < emittedIsBot.length && emittedIsBot[daAnchor]) {
+              daAnchor += 1;
             }
             const botAnchor = botPosByDs.get(ds);
             // Prefer the earlier of completion-time preceding-message anchor (`daAnchor`) and
