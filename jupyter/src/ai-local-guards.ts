@@ -205,11 +205,13 @@ interface LocalTurnGuardContext {
 interface ManagerPrivacyBridge {
   t: () => void;
   rt: <T>(fn: () => T) => T;
-  ct: (messages: unknown[], trustedRemote: boolean, mergeDirect: boolean) => void;
+  ct: (messages: unknown[], trustedRemote: boolean, directAnchors?: ReadonlyMap<number, number>) => void;
+  di: (trustedRemote: boolean) => Set<number>;
+  od: (fn: (ds: number) => void) => () => void;
   ap: (getCandidates: () => readonly LocalTurnGuardContext[]) => () => void;
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
-  eo: (eventKey: string) => { l: boolean; ce: number } | undefined;
+  eo: (eventKey: string) => { l: boolean; ce: number; ds?: number } | undefined;
   cs: () => { ce: number; cc: number; ss: number; pc: boolean; gs: number; ad: boolean };
   oc: (fn: () => void) => () => void;
 }
@@ -320,6 +322,7 @@ interface ActiveGeneration {
   readonly loc: boolean;
   readonly rk?: string;
   readonly ce: number;
+  readonly ds?: number;
   readonly sn: Set<unknown>;
   u?: unknown;
   s: boolean;
@@ -455,9 +458,11 @@ export function installZeroEgressAgentManagerGuard(
   let clearInternalStopDepth = 0;
   let externalStopSeq = 0;
   let generationActivitySeq = 0;
-  const directHistoryEntries = new WeakSet<object>();
+  let nextDirectSeq = 0;
+  const directHistoryEntries = new WeakMap<object, number>();
   let pendingClearPromise: Promise<void> | undefined;
   const clearListeners = new Set<() => void>();
+  const directListeners = new Set<(ds: number) => void>();
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
   const activeControllers = new Set<AbortController>();
   const activeGenPromises = new Set<Promise<void>>();
@@ -466,13 +471,15 @@ export function installZeroEgressAgentManagerGuard(
   const activeGenerations: ActiveGeneration[] = [];
   let liveLocalStreams = 0;
   let lastYieldedStreamIsLocal: boolean | undefined = undefined;
-  const eventOrigins = new Map<string, { l: boolean; ce: number }>();
-  const recordEventOrigin = (key: string, isLocal: boolean): void => {
+  let lastYieldedStreamDirectSeq: number | undefined = undefined;
+  const eventOrigins = new Map<string, { l: boolean; ce: number; ds?: number }>();
+  const recordEventOrigin = (key: string, isLocal: boolean, ds?: number): void => {
     const eventCe = pendingClearPromise ? clearHistoryEpoch - 1 : clearHistoryEpoch;
     const prev = eventOrigins.get(key);
     eventOrigins.set(key, {
       l: prev?.l === true || isLocal,
       ce: prev ? Math.min(prev.ce, eventCe) : eventCe,
+      ds: prev?.ds ?? ds,
     });
     if (eventOrigins.size > 2000) {
       const oldest = eventOrigins.keys().next().value;
@@ -649,14 +656,21 @@ export function installZeroEgressAgentManagerGuard(
           : activeTurnStartedLocal ||
             activeGenerateTurns.some((t) => t.loc || t.hit) ||
             isCurrentAgentStrictlyLocal());
+      const liveDirect = activeGenerations.filter((g) => !g.t && g.ce === clearHistoryEpoch);
+      const originDirectSeq =
+        lastYieldedStreamDirectSeq !== undefined
+          ? lastYieldedStreamDirectSeq
+          : liveDirect.length === 1 && activeGenerateTurns.length === 0
+            ? liveDirect[0].ds
+            : undefined;
       const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
       if (event?.type === "message_start" && isNonEmptyStr(data?.messageId)) {
-        recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
+        recordEventOrigin(`msg:${data.messageId}`, originIsLocal, originDirectSeq);
       } else if (
         (event?.type === "tool_call_start" || event?.type === "tool_call_complete") &&
         isNonEmptyStr(data?.callId)
       ) {
-        recordEventOrigin(`tool:${data.callId}`, originIsLocal);
+        recordEventOrigin(`tool:${data.callId}`, originIsLocal, originDirectSeq);
       }
       return origEmit.call(this, event);
     };
@@ -688,55 +702,126 @@ export function installZeroEgressAgentManagerGuard(
         trustedRemoteHistoryDepth -= 1;
       }
     },
-    ct: (messages: unknown[], trustedRemote: boolean, mergeDirect: boolean): void => {
-      if (!isFn(origSetHistory)) return;
-      const directSlice: Array<{ m: unknown; l: boolean }> = [];
+    di: (trustedRemote: boolean): Set<number> => {
+      const ids = new Set<number>();
       const curHist = getHist(manager);
-      if (mergeDirect && isArr(curHist)) {
+      if (isArr(curHist)) {
         for (const m of curHist) {
-          if (!isObj(m) || !directHistoryEntries.has(m)) continue;
-          const isEntryLocal = localOriginMessages.has(m);
-          if (trustedRemote && isEntryLocal) continue;
-          directSlice.push({ m, l: isEntryLocal });
+          if (!isObj(m)) continue;
+          const ds = directHistoryEntries.get(m);
+          if (ds === undefined) continue;
+          if (trustedRemote && localOriginMessages.has(m)) continue;
+          ids.add(ds);
         }
       }
-      const combined =
-        directSlice.length > 0 ? [...messages, ...directSlice.map((d) => d.m)] : messages;
+      return ids;
+    },
+    od: (fn: (ds: number) => void) => {
+      directListeners.add(fn);
+      return () => {
+        directListeners.delete(fn);
+      };
+    },
+    ct: (
+      messages: unknown[],
+      trustedRemote: boolean,
+      directAnchors?: ReadonlyMap<number, number>,
+    ): void => {
+      if (!isFn(origSetHistory)) return;
+      const byIdx = new Map<number, Array<{ m: unknown; ds: number; l: boolean }>>();
+      let directCount = 0;
+      const curHist = getHist(manager);
+      if (directAnchors && isArr(curHist)) {
+        for (const m of curHist) {
+          if (!isObj(m)) continue;
+          const ds = directHistoryEntries.get(m);
+          if (ds === undefined) continue;
+          const isEntryLocal = localOriginMessages.has(m);
+          if (trustedRemote && isEntryLocal) continue;
+          const rawPos = directAnchors.get(ds) ?? messages.length;
+          const pos = Math.max(0, Math.min(messages.length, rawPos));
+          let bucket = byIdx.get(pos);
+          if (!bucket) {
+            bucket = [];
+            byIdx.set(pos, bucket);
+          }
+          bucket.push({ m, ds, l: isEntryLocal });
+          directCount += 1;
+        }
+      }
+      const combined: unknown[] = [];
+      const meta: Array<{ ds?: number; l?: boolean }> = [];
+      if (directCount > 0) {
+        for (let i = 0; i <= messages.length; i++) {
+          const ins = byIdx.get(i);
+          if (ins) {
+            for (const d of ins) {
+              combined.push(d.m);
+              meta.push({ ds: d.ds, l: d.l });
+            }
+          }
+          if (i < messages.length) {
+            combined.push(messages[i]);
+            meta.push({});
+          }
+        }
+      } else {
+        for (const m of messages) combined.push(m);
+      }
       runInternalStop(() => origSetHistory.call(manager, combined));
       const hist = getHist(manager);
       if (trustedRemote) {
         tagRemoteHistory(hist);
       } else {
+        // Local rebuilds tag all committed entries as `localOriginMessages` + `localHistoryTainted`
+        // directly so even if the manager switched to Remote mid-rebuild, `stripLocalHistoryInPlace`
+        // and `guardedStream`'s local-origin filter keep Local entries out of Remote prompts.
         localHistoryTainted = true;
         tagHistoryEntries(true);
       }
       recordKnownHistory(hist);
-      if (directSlice.length > 0 && isArr(hist)) {
+      if (directCount > 0 && isArr(hist)) {
         if (hist.length === combined.length) {
-          for (let i = 0; i < directSlice.length; i++) {
-            const s = hist[messages.length + i];
-            if (!isObj(s)) continue;
-            directHistoryEntries.add(s);
-            if (!trustedRemote && !directSlice[i].l) {
+          for (let i = 0; i < hist.length; i++) {
+            const md = meta[i];
+            const s = hist[i];
+            if (!md || md.ds === undefined || !isObj(s)) continue;
+            directHistoryEntries.set(s, md.ds);
+            if (!trustedRemote && !md.l) {
               localOriginMessages.delete(s);
               remoteOriginMessages.add(s);
             }
           }
         } else {
-          const sigs = new Map<string, number>();
-          for (const d of directSlice) {
-            const k = safeJson(d.m);
-            if (k !== undefined) sigs.set(k, (sigs.get(k) ?? 0) + 1);
+          const nonDirectSigs = new Set<string>();
+          for (const m of messages) {
+            const k = safeJson(m);
+            if (k !== undefined) nonDirectSigs.add(k);
           }
-          for (let i = hist.length - 1; i >= 0 && sigs.size > 0; i--) {
-            const s = hist[i];
-            if (!isObj(s)) continue;
+          const sigs = new Map<string, Array<{ ds: number; l: boolean }>>();
+          for (const bucket of byIdx.values()) {
+            for (const d of bucket) {
+              const k = safeJson(d.m);
+              if (k === undefined) continue;
+              let q = sigs.get(k);
+              if (!q) {
+                q = [];
+                sigs.set(k, q);
+              }
+              q.push({ ds: d.ds, l: d.l });
+            }
+          }
+          for (const s of hist) {
+            if (!isObj(s) || sigs.size === 0) continue;
             const k = safeJson(s);
-            const rem = k !== undefined ? sigs.get(k) : undefined;
-            if (rem) {
-              directHistoryEntries.add(s);
-              if (rem === 1) sigs.delete(k!);
-              else sigs.set(k!, rem - 1);
+            const q = k !== undefined ? sigs.get(k) : undefined;
+            if (!q || q.length === 0) continue;
+            const hit = q.shift()!;
+            if (q.length === 0) sigs.delete(k!);
+            directHistoryEntries.set(s, hit.ds);
+            if (!trustedRemote && !hit.l && !nonDirectSigs.has(k!)) {
+              localOriginMessages.delete(s);
+              remoteOriginMessages.add(s);
             }
           }
         }
@@ -879,6 +964,8 @@ export function installZeroEgressAgentManagerGuard(
       const owner = isFirstStep
         ? (directGen ?? matchedGens.find((g) => !g.s) ?? matchedGens[0])
         : undefined;
+      const streamOwner = directGen ?? owner ?? (matchedGens.length === 1 ? matchedGens[0] : undefined);
+      const streamDirectSeq = streamOwner && !streamOwner.t ? streamOwner.ds : undefined;
 
       let callArgs = args;
       if (args && isArr(args.messages)) {
@@ -1080,6 +1167,7 @@ export function installZeroEgressAgentManagerGuard(
                     }
                   }
                   lastYieldedStreamIsLocal = agentSnapshot.l;
+                  lastYieldedStreamDirectSeq = streamDirectSeq;
                   yield part;
                 }
               } catch (err) {
@@ -1091,6 +1179,9 @@ export function installZeroEgressAgentManagerGuard(
                 }
                 if (lastYieldedStreamIsLocal === agentSnapshot.l) {
                   lastYieldedStreamIsLocal = undefined;
+                }
+                if (lastYieldedStreamDirectSeq === streamDirectSeq) {
+                  lastYieldedStreamDirectSeq = undefined;
                 }
               }
             },
@@ -1427,12 +1518,14 @@ export function installZeroEgressAgentManagerGuard(
       }
 
       const myClearEpoch = clearHistoryEpoch;
+      const directSeq = !ownedTurn ? ++nextDirectSeq : undefined;
       const gen: ActiveGeneration = {
         m: message,
         t: ownedTurn,
         loc: entryClaimsLocal,
         rk: !entryClaimsLocal ? (ownedTurn?.rk ?? liveRemoteKey) : undefined,
         ce: myClearEpoch,
+        ds: directSeq,
         sn: new Set<unknown>(),
         s: false,
         blk: false,
@@ -1606,12 +1699,21 @@ export function installZeroEgressAgentManagerGuard(
               }
             }
           }
-          for (const m of newDirectEntries) {
-            directHistoryEntries.add(m);
-            if (gen.loc || endedAsLocal) {
-              localOriginMessages.add(m);
-            } else if (!localOriginMessages.has(m)) {
-              remoteOriginMessages.add(m);
+          if (directSeq !== undefined && newDirectEntries.length > 0) {
+            for (const m of newDirectEntries) {
+              directHistoryEntries.set(m, directSeq);
+              if (gen.loc || endedAsLocal) {
+                localOriginMessages.add(m);
+              } else if (!localOriginMessages.has(m)) {
+                remoteOriginMessages.add(m);
+              }
+            }
+            for (const fn of [...directListeners]) {
+              try {
+                fn(directSeq);
+              } catch {
+                // Isolate listener errors on disposed personas.
+              }
             }
           }
           if (endedAsLocal && turn) {
@@ -1624,6 +1726,7 @@ export function installZeroEgressAgentManagerGuard(
           }
           if (turnDepth === 1) {
             lastYieldedStreamIsLocal = undefined;
+            lastYieldedStreamDirectSeq = undefined;
             tagHistoryEntries(endedAsLocal);
           }
           turnDepth -= 1;
@@ -2030,7 +2133,15 @@ export function installZeroEgressPersonaGuard(
 
   const bridgeStates = new WeakMap<
     ManagerPrivacyBridge,
-    { c: number; i: Set<string>; o: WeakSet<object>; p: Set<string>; s: boolean }
+    {
+      c: number;
+      i: Set<string>;
+      o: WeakSet<object>;
+      p: Set<string>;
+      dm: Map<string, number>;
+      da: Map<number, string | null>;
+      s: boolean;
+    }
   >();
   const syncBridgeClearState = (
     b: ManagerPrivacyBridge | undefined,
@@ -2040,26 +2151,52 @@ export function installZeroEgressPersonaGuard(
     const st = getBridgeState(b);
     const liveCe = b.cs().ce;
     if (liveCe > st.c) {
-      st.c = liveCe;
+      // Preserve in-flight pending event IDs BEFORE reading `getMsgs()`, and advance `st.c`
+      // ONLY AFTER `getMsgs()` succeeds so a transient model-getter failure during `clearHistory()`
+      // retries on the next synchronization instead of skipping the epoch (Codex R77 P1 #1).
+      for (const pid of st.p) st.i.add(pid);
       const msgs = getMsgs();
       const idx = isStr(upToMessageId) ? msgs.findIndex((m) => m.id === upToMessageId) : -1;
       for (const m of idx === -1 ? msgs : msgs.slice(0, idx)) {
         if (isNonEmptyStr(m.id)) st.i.add(m.id);
         if (isObj(m)) st.o.add(m);
       }
-      for (const pid of st.p) st.i.add(pid);
+      st.c = liveCe;
     }
     return st;
   };
   const getBridgeState = (b: ManagerPrivacyBridge) => {
     let st = bridgeStates.get(b);
     if (!st) {
-      st = { c: 0, i: new Set<string>(), o: new WeakSet<object>(), p: new Set<string>(), s: false };
+      st = {
+        c: 0,
+        i: new Set<string>(),
+        o: new WeakSet<object>(),
+        p: new Set<string>(),
+        dm: new Map<string, number>(),
+        da: new Map<number, string | null>(),
+        s: false,
+      };
       bridgeStates.set(b, st);
       if (!disposed) {
         disposeUnsubs.add(
           b.oc(() => {
             if (!disposed) syncBridgeClearState(b);
+          }),
+        );
+        disposeUnsubs.add(
+          b.od((ds) => {
+            if (disposed || st!.da.has(ds)) return;
+            const msgs = getMsgs();
+            let afterId: string | null = null;
+            for (let i = msgs.length - 1; i >= 0; i--) {
+              const id = msgs[i]?.id;
+              if (isNonEmptyStr(id) && st!.dm.get(id) !== ds) {
+                afterId = id;
+                break;
+              }
+            }
+            st!.da.set(ds, afterId);
           }),
         );
       }
@@ -2074,14 +2211,14 @@ export function installZeroEgressPersonaGuard(
   // async `sendMessage` / `_waitForMessage` completes during a subsequent remote turn is STILL
   // attributed to its originating local generation and NEVER claimed as remote history, and a
   // delayed reply whose clear epoch was superseded never leaks across `clearHistory()` (Codex R76 P1 #1).
-  type EventOrigin = { l: boolean; br?: ManagerPrivacyBridge; ce?: number };
+  type EventOrigin = { l: boolean; br?: ManagerPrivacyBridge; ce?: number; ds?: number };
   const resolveEventOrigin = (eventKey: string | undefined): EventOrigin => {
     const mgr = getAgent();
     const bridge = getBridge(mgr);
     if (eventKey && bridge?.te()) {
       const rec = bridge.eo(eventKey);
       // Fail closed if the manager tracks events but this event ID was never recorded as remote.
-      return { l: rec?.l !== false, br: bridge, ce: rec?.ce ?? bridge.cs().ce };
+      return { l: rec?.l !== false, br: bridge, ce: rec?.ce ?? bridge.cs().ce, ds: rec?.ds };
     }
     return {
       l: [...activeTurns].some((t) => t.loc || t.hit) || isMgrLocal(mgr) || isAgentStrictlyLocal(mgr),
@@ -2100,8 +2237,10 @@ export function installZeroEgressPersonaGuard(
     if (!isNonEmptyStr(chatMsgId)) return;
     claimedBotIds.add(chatMsgId);
     const cleared = isOriginCleared(origin);
-    if (cleared && origin.br) {
-      getBridgeState(origin.br).i.add(chatMsgId);
+    if (origin.br) {
+      const st = getBridgeState(origin.br);
+      if (cleared) st.i.add(chatMsgId);
+      if (origin.ds !== undefined) st.dm.set(chatMsgId, origin.ds);
     }
     if (origin.l) {
       store.markLocalChat(getChatKey(), [chatMsgId]);
@@ -2308,7 +2447,7 @@ export function installZeroEgressPersonaGuard(
       pendingRebuild = undefined;
     }
   };
-  let syncHistoryDepth = 0;
+  let nextRebuildIsAutoSync = false;
   const origSyncHistory = persona._syncHistory;
   const hasSyncHistory = isFn(origSyncHistory);
   if (hasSyncHistory) {
@@ -2323,9 +2462,10 @@ export function installZeroEgressPersonaGuard(
         const st = getBridgeState(b);
         const live = b.cs();
         // Only skip `_syncHistory` while a direct generation is actively in-flight (`live.ad`)
-        // so we never abort it; completed direct entries are merged on auto-sync without
-        // blocking explicit `rebuildHistory()` or Local context recovery (Codex R76 P1/P2).
+        // so we never abort it; invalidate `_currentModelKey` when deferring so returning to a
+        // prior provider (e.g. Local) still rebuilds context once settled (Codex R77 P2 #2).
         if (live.ad) {
+          persona._currentModelKey = undefined;
           pendingRebuild = undefined;
           st.s = true;
           return;
@@ -2336,11 +2476,20 @@ export function installZeroEgressPersonaGuard(
         st.s = true;
       }
       resetSyncKeyIfStopped(mgr);
-      syncHistoryDepth += 1;
+      // Scope auto-sync flag strictly to the synchronous `_rebuildHistory` call invoked by THIS
+      // `origSyncHistory` frame so an overlapping explicit `persona.rebuildHistory()` during async
+      // attachment processing NEVER inherits `isAutoSync = true` (Codex R77 P1 #2 & Opus R77 P3).
+      const syncProxy = wrapMethod(this, "_rebuildHistory", (msgs) => {
+        nextRebuildIsAutoSync = true;
+        try {
+          return this._rebuildHistory!(msgs);
+        } finally {
+          nextRebuildIsAutoSync = false;
+        }
+      });
       try {
-        return await origSyncHistory.call(this, messageId);
+        return await origSyncHistory.call(syncProxy, messageId);
       } finally {
-        syncHistoryDepth -= 1;
         // When stale `persona._settingsModel` cannot resolve `mgr.activeProvider` (e.g. distinct-ID
         // swap to R2), upstream `_syncHistory` returns early leaving `_currentModelKey` stale on
         // the prior provider (e.g. Local), which would skip rebuilding on return (Codex R76 P2 #2).
@@ -2696,7 +2845,8 @@ export function installZeroEgressPersonaGuard(
       messages?: readonly GuardableChatMessage[],
     ) {
       const myRebuildSeq = ++rebuildHistorySeq;
-      const isAutoSync = syncHistoryDepth > 0;
+      const isAutoSync = nextRebuildIsAutoSync;
+      nextRebuildIsAutoSync = false;
       const snap = syncReopenedLocalTaint();
       const source = messages ?? getMsgs();
       const mgr = getAgent();
@@ -2707,6 +2857,73 @@ export function installZeroEgressPersonaGuard(
           ? { b: bridge, ...cancelAtStart, seq: myRebuildSeq, r: false }
           : undefined;
       const isLocal = isMgrLocal(mgr) || isAgentStrictlyLocal(mgr);
+      const clearedState = syncBridgeClearState(bridge);
+      const liveSource = source.filter(
+        (m) =>
+          !(clearedState && ((isStr(m.id) && clearedState.i.has(m.id)) || clearedState.o.has(m))) &&
+          !isCancelledPromptId(m.id, bridge, cancelAtStart),
+      );
+      const chatKey = getChatKey();
+      const eligibleSource = isLocal
+        ? liveSource
+        : liveSource.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
+      // For auto-sync rebuilds (`_syncHistory`), deduplicate direct-generation bot replies that
+      // connected Personas also inserted into `model.messages` and compute exact chronological
+      // splice indices so direct conversations keep their original order with zero duplicate
+      // assistant turns (Codex R77 P2 #1 & Opus R77 P2).
+      let directAnchors: Map<number, number> | undefined;
+      let rebuildInput = eligibleSource;
+      if (isAutoSync && bridge) {
+        const liveDirectIds = bridge.di(!isLocal);
+        directAnchors = new Map<number, number>();
+        if (liveDirectIds.size > 0) {
+          const deduped: GuardableChatMessage[] = [];
+          const emittedAfterId = new Map<string, number>();
+          let emittedIdx = 0;
+          for (const m of eligibleSource) {
+            const msgDs = isNonEmptyStr(m.id) ? clearedState?.dm.get(m.id) : undefined;
+            if (msgDs !== undefined && liveDirectIds.has(msgDs)) {
+              if (!directAnchors.has(msgDs)) directAnchors.set(msgDs, emittedIdx);
+              continue;
+            }
+            deduped.push(m);
+            const atts = (m as { attachments?: unknown }).attachments;
+            if ((m.sender?.bot !== true && isArr(atts) && atts.length > 0) || Boolean(m.body)) {
+              emittedIdx += 1;
+            }
+            if (isNonEmptyStr(m.id)) emittedAfterId.set(m.id, emittedIdx);
+          }
+          for (const ds of liveDirectIds) {
+            if (directAnchors.has(ds)) continue;
+            if (clearedState?.da.has(ds)) {
+              const afterId = clearedState.da.get(ds);
+              if (afterId === null) {
+                directAnchors.set(ds, 0);
+              } else if (afterId !== undefined && emittedAfterId.has(afterId)) {
+                directAnchors.set(ds, emittedAfterId.get(afterId)!);
+              } else if (afterId !== undefined) {
+                const srcIdx = source.findIndex((m) => m.id === afterId);
+                if (srcIdx >= 0) {
+                  let anchor = 0;
+                  for (let i = srcIdx - 1; i >= 0; i--) {
+                    const prevId = source[i]?.id;
+                    if (isNonEmptyStr(prevId) && emittedAfterId.has(prevId)) {
+                      anchor = emittedAfterId.get(prevId)!;
+                      break;
+                    }
+                  }
+                  directAnchors.set(ds, anchor);
+                } else {
+                  directAnchors.set(ds, emittedIdx);
+                }
+              }
+            } else {
+              directAnchors.set(ds, emittedIdx);
+            }
+          }
+          rebuildInput = deduped;
+        }
+      }
       // Scope trusted remote history commits strictly to THIS filtered rebuild and reject
       // superseded rebuilds, swapped bridges, intervening direct generations (`gs`), or
       // post-clear / pending-clear / post-stop stale commits on BOTH trusted & ordinary paths.
@@ -2748,31 +2965,22 @@ export function installZeroEgressPersonaGuard(
           }
           pendingRebuild = undefined;
           if (b) {
-            b.ct(msgs, trustedRemote, isAutoSync);
+            b.ct(msgs, trustedRemote, directAnchors);
             return;
           }
           return targetMgr.setHistory?.(msgs);
         });
 
-      const clearedState = syncBridgeClearState(bridge);
-      const liveSource = source.filter(
-        (m) =>
-          !(clearedState && ((isStr(m.id) && clearedState.i.has(m.id)) || clearedState.o.has(m))) &&
-          !isCancelledPromptId(m.id, bridge, cancelAtStart),
-      );
       try {
         if (isLocal) {
-          markLocalTurn(getChatKey(), mgr);
-          return await origRebuildHistory.call(wrapHistoryProxy(this, false), liveSource);
+          markLocalTurn(chatKey, mgr);
+          return await origRebuildHistory.call(wrapHistoryProxy(this, false), rebuildInput);
         }
-        const chatKey = getChatKey();
-        // Single zero-copy O(1) snapshot for the entire history filter pass (never per-message storage reads).
-        const remoteOnly = liveSource.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
         const proxied = wrapHistoryProxy(this, true);
         // Synchronous-only trust window covers closure-based sync mocks without ever spanning an `await`.
         const rebuildP = bridge
-          ? bridge.rt(() => origRebuildHistory.call(proxied, remoteOnly))
-          : origRebuildHistory.call(proxied, remoteOnly);
+          ? bridge.rt(() => origRebuildHistory.call(proxied, rebuildInput))
+          : origRebuildHistory.call(proxied, rebuildInput);
         return await rebuildP;
       } finally {
         if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r) {
