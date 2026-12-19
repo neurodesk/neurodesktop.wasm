@@ -385,9 +385,6 @@ class WebappsPanel extends Widget {
       if (app.remoteCompute) {
         badges.append(makeBadge("Compute server", "ok"));
       }
-      if (app.experimental) {
-        badges.append(makeBadge("Experimental", "warn"));
-      }
 
       card.append(top, desc, badges);
 
