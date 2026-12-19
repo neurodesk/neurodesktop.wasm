@@ -1,11 +1,9 @@
 ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 FROM scratch AS apptainer
-# Apptainer's non-setuid arm64 package for Ubuntu 24.04 and the FUSE ABI
-# it needs. Debian trixie provides the newer ABI for its own FUSE tools.
-ADD --checksum=sha256:1419e5b9e6cf2849949d5fccbc0e32e4458cc99977349f2ec2d7c600c0862160 \
-    https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu/pool/main/a/apptainer/apptainer_1.6.0-1~noble_arm64.deb /apptainer.deb
-ADD --checksum=sha256:6928a77e354bf66ddae04f070c5e5bd6f3d177b9189fc91d0b15e35500dd1dba \
-    https://deb.debian.org/debian/pool/main/f/fuse3/libfuse3-3_3.14.0-4_arm64.deb /libfuse3-3.deb
+# Apptainer's immutable non-setuid arm64 Debian trixie+ release package (GitHub Releases,
+# unlike Launchpad PPA which prunes superseded patch builds).
+ADD --checksum=sha256:bd7730a236efdb6268464ab96f652b359a768477450b793f34ca94f8be5ebe1a \
+    https://github.com/apptainer/apptainer/releases/download/v1.6.0/apptainer_1.6.0-trixie%2B_arm64.deb /apptainer.deb
 
 # Xorg loads Mesa at startup. Build the virgl driver
 # from the distro's patched source without the LLVM-backed hardware drivers.
@@ -32,7 +30,7 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash dbus dbus-x11 desktop-file-utils libglib2.0-bin fonts-dejavu-core fuse-overlayfs libseccomp2 lmod adwaita-icon-theme-legacy \
       lxterminal openbox pcmanfm python3 squashfuse xserver-xorg-core xserver-xorg-input-evdev x11-xserver-utils libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libvulkan1 mesa-utils vulkan-tools x11-utils xauth xdotool \
-      /tmp/packages/apptainer.deb /tmp/packages/libfuse3-3.deb \
+      /tmp/packages/apptainer.deb \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash --uid 1000 user \
     && mkdir -p /usr/local/libexec /cvmfs/neurodesk.ardc.edu.au \
