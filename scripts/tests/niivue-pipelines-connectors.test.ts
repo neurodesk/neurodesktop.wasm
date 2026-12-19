@@ -825,6 +825,23 @@ test("Wave H3 Neurodesk Webapps catalog validation, deduplication, streaming cap
     assert.equal(fallbackRes.ok, false);
     assert.deepEqual(fallbackUrls, [WEBAPPS_CATALOG_JSON_URL, WEBAPPS_URL]);
 
+    // Live refresh also falls back to landing-page HTML on unsupported schemaVersion (e.g. v2)
+    const v2FallbackUrls: string[] = [];
+    const v2Fetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      v2FallbackUrls.push(url);
+      if (url === WEBAPPS_CATALOG_JSON_URL) {
+        return new Response(JSON.stringify({ schemaVersion: 2, apps: jsonApps }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+    };
+    const v2FallbackRes = await refreshLiveWebappsCatalog(BUNDLED_WEBAPPS, v2Fetch);
+    assert.equal(v2FallbackRes.ok, false);
+    assert.deepEqual(v2FallbackUrls, [WEBAPPS_CATALOG_JSON_URL, WEBAPPS_URL]);
+
     // Corrupted/legacy localStorage entry missing modalities/anatomy/keywords must be rejected cleanly
     const prevLs = (globalThis as Record<string, unknown>).localStorage;
     const fakeLs = new Map<string, string>();

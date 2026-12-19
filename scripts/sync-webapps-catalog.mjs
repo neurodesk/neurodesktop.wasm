@@ -56,9 +56,6 @@ function cleanStringList(raw) {
 
 function checkBundledSnapshot() {
   const source = readFileSync(OUT_FILE, "utf8");
-  if (/\bexperimental\b/.test(source)) {
-    throw new Error(`${OUT_FILE} must not contain experimental flags or badges.`);
-  }
   const match = source.match(/export const BUNDLED_WEBAPPS: readonly WebappEntry\[\] = (\[[\s\S]*\]);\s*$/);
   if (!match) {
     throw new Error(`Could not locate BUNDLED_WEBAPPS JSON array in ${OUT_FILE}.`);

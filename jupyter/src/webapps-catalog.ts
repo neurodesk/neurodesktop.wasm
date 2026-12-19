@@ -540,9 +540,13 @@ export async function refreshLiveWebappsCatalog(
       const contentType = (jsonRes.headers.get("content-type") ?? "").toLowerCase();
       const trimmed = body.text.trimStart();
       if (contentType.includes("text/html") || trimmed.startsWith("<")) {
-        parsed = parseWebappsCatalogHtml(body.text, bundledApps);
+        const htmlParsed = parseWebappsCatalogHtml(body.text, bundledApps);
+        if (htmlParsed.ok) parsed = htmlParsed;
+        else tryHtmlFallback = true;
       } else {
-        parsed = parseWebappsCatalogJson(body.text, bundledApps);
+        const jsonParsed = parseWebappsCatalogJson(body.text, bundledApps);
+        if (jsonParsed.ok) parsed = jsonParsed;
+        else tryHtmlFallback = true;
       }
     } else if (jsonRes.status === 404) {
       tryHtmlFallback = true;
