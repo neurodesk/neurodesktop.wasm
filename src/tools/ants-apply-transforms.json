@@ -4,7 +4,7 @@
   "description": "ANTs antsApplyTransforms: apply one or two affine/warp transforms to resample a moving 2D/3D image into reference space.",
   "tool-version": "latest arm64 build",
   "schema-version": "0.5",
-  "command-line": "antsApplyTransforms -d [DIM] -i [INPUT] -r [REFERENCE] -o [OUTPUT] [T1] [T2] [INTERP]",
+  "command-line": "antsApplyTransforms -d [DIM] -i [INPUT] -r [REFERENCE] -o [OUTPUT] [T1] [T2] [INTERP] [FLOAT]",
   "container-image": { "type": "neurodesk", "image": "ants" },
   "inputs": [
     {
@@ -58,6 +58,16 @@
       "optional": true,
       "default-value": "Linear",
       "value-choices": ["Linear", "NearestNeighbor", "BSpline", "GenericLabel", "MultiLabel"]
+    },
+    {
+      "id": "float",
+      "name": "Single-precision float32 (--float)",
+      "description": "Resample in 32-bit float (enables in-browser WebAssembly acceleration for 3D Linear/NearestNeighbor).",
+      "type": "Flag",
+      "value-key": "[FLOAT]",
+      "command-line-flag": "--float",
+      "optional": true,
+      "default-value": false
     },
     {
       "id": "output",
