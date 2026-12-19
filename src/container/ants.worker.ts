@@ -263,7 +263,11 @@ self.onmessage = async (event: MessageEvent<AntsWorkerRequest>) => {
   } catch (err) {
     const reply: AntsWorkerReply = {
       id: req.id,
-      error: err instanceof Error ? err.message : String(err),
+      error: err instanceof Error
+        ? err.message
+        : typeof err === "number"
+          ? `uncaught C++ exception (${err})`
+          : String(err),
       log: currentLog,
     };
     self.postMessage(reply);

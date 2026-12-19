@@ -265,7 +265,11 @@ self.onmessage = async (event: MessageEvent<N4WorkerRequest>) => {
   } catch (err) {
     const reply: N4WorkerReply = {
       id: req.id,
-      error: err instanceof Error ? err.message : String(err),
+      error: err instanceof Error
+        ? err.message
+        : typeof err === "number"
+          ? `uncaught C++ exception (${err})`
+          : String(err),
       log: currentLog,
     };
     self.postMessage(reply);

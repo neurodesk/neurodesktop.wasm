@@ -101,4 +101,4 @@ The CI workflow (`.github/workflows/ci.yml`) builds `dist/` once with typechecki
 
 ## Licenses
 
-`neurodesktop.wasm` source code is MIT-licensed ([`LICENSE`](LICENSE)). Built distributions bundle third-party notices and corresponding GPL-2.0 source links for Unkernel (`unkernel.wasm`, `virgl.wasm`, `kwvk-naga.wasm`) and on-demand WebAssembly runtimes (`@neurodesk/registration`, `@neurodesk/n4`) in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and publish them under `dist/licenses/`.
+`neurodesktop.wasm` source code is MIT-licensed ([`LICENSE`](LICENSE)). Built distributions bundle third-party license notices — including GPL-2.0 source links for Unkernel (`unkernel.wasm`, `virgl.wasm`, `kwvk-naga.wasm`) and Apache-2.0 notices for on-demand WebAssembly runtimes (`@neurodesk/registration`, `@neurodesk/n4`) — in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and publish them under `dist/licenses/`.

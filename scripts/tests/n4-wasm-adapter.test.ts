@@ -138,12 +138,12 @@ test("parseN4BiasFieldCorrectionArgs accepts verified 3D NIfTI invocations", () 
   });
 
   const longForm = parseN4BiasFieldCorrectionArgs([
-    "--image-dimensionality=3",
+    "--image-dimensionality", "3",
     "--input-image", "t1.nii",
-    "--shrink-factor=2",
+    "--shrink-factor", "2",
     "--rescale-intensities",
     "--verbose",
-    "--output=out.nii.gz",
+    "--output", "out.nii.gz",
   ]);
   assert.deepEqual(longForm, {
     input: "t1.nii",
@@ -166,6 +166,14 @@ test("parseN4BiasFieldCorrectionArgs rejects unsupported flags, omitted -d, and 
     ["omitted -d", ["-i", "t1.nii.gz", "-o", "out.nii.gz"]],
     ["2D image (-d 2)", ["-d", "2", "-i", "t1.nii.gz", "-o", "out.nii.gz"]],
     ["4D image (-d 4)", ["-d", "4", "-i", "t1.nii.gz", "-o", "out.nii.gz"]],
+    ["--flag=value syntax (ANTs rejects =)", ["--image-dimensionality=3", "-i", "t1.nii.gz", "-o", "out.nii.gz"]],
+    ["--shrink-factor=4 syntax", [...base, "--shrink-factor=4"]],
+    ["-r true word literal (ANTs requires 0/1)", [...base, "-r", "true"]],
+    ["-v false word literal (ANTs requires 0/1)", [...base, "-v", "false"]],
+    ["uppercase .NII.GZ extension", ["-d", "3", "-i", "t1.nii.gz", "-o", "OUT.NII.GZ"]],
+    ["whitespace inside [out, bias]", ["-d", "3", "-i", "t1.nii.gz", "-o", "[out.nii.gz, bias.nii.gz]"]],
+    ["invalid bspline letters (-b [A,B])", [...base, "-b", "[A,B]"]],
+    ["invalid bspline semicolon (-b [1;2])", [...base, "-b", "[1;2]"]],
     ["non-NIfTI input (.mha)", ["-d", "3", "-i", "t1.mha", "-o", "out.nii.gz"]],
     ["non-NIfTI output (.nrrd)", ["-d", "3", "-i", "t1.nii.gz", "-o", "out.nrrd"]],
     ["non-NIfTI bias output", ["-d", "3", "-i", "t1.nii.gz", "-o", "[out.nii.gz,bias.mha]"]],

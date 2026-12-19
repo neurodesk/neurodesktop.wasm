@@ -13,19 +13,22 @@ import {
 
 /**
  * Reverse-WASM adapter for `N4BiasFieldCorrection` (`ants/2.6.5`) backed by the
- * pinned `@neurodesk/n4` WebAssembly binary (`n4-bias.wasm`, upstream ANTs
- * `N4BiasFieldCorrection.cxx` with NIfTI I/O).
+ * pinned `@neurodesk/n4` WebAssembly binary (`n4-bias.wasm`, built from pinned
+ * ANTs `52bc0ab` / `2.6.2-neurodesk-wasm`, whose `N4BiasFieldCorrection.cxx`
+ * and CLI parser match ANTs `2.6.5` with NIfTI I/O).
  *
  * Parity scope (verified against `ants_arm64_2.6.5_20261012` on CVMFS):
  * - Explicit 3D dimensionality (`-d 3` / `--image-dimensionality 3`)
- * - NIfTI input (`-i`), optional mask (`-x`), optional weight (`-w`), and output
- *   (`-o out.nii.gz` or `-o [out.nii.gz,bias.nii.gz]`) inside `/data` (or `/work`)
- * - Standard N4 parameters: `-s` shrink factor, `-c` convergence, `-b` bspline
- *   fitting, `-t` histogram sharpening, `-r` rescale intensities, `-v` verbose
+ * - Lowercase NIfTI input (`-i`), optional mask (`-x`), optional weight (`-w`),
+ *   and output (`-o out.nii.gz` or `-o [out.nii.gz,bias.nii.gz]`) inside `/data` (or `/work`)
+ * - Standard space-separated N4 parameters: `-s` shrink factor, `-c` convergence,
+ *   `-b` bspline fitting, `-t` histogram sharpening, `-r` (`0`/`1`/bare) rescale
+ *   intensities, `-v` (`0`/`1`/bare) verbose
  *
- * Any unsupported flag, omitted `-d`, non-NIfTI format, path outside `/data`,
- * offline/unavailable runtime fetch, or non-zero WASM exit returns `undefined`
- * with zero partial writes so the real container stays authoritative.
+ * Any unsupported flag, `--flag=value` syntax, omitted `-d`, non-NIfTI or uppercase
+ * extension, path outside `/data`, offline/unavailable runtime fetch, or non-zero
+ * WASM exit returns `undefined` with zero partial writes so the real container
+ * stays authoritative.
  */
 
 export interface ParsedN4Args {
@@ -70,20 +73,18 @@ export type N4Executor = (
 
 const SHRINK_RE = /^[1-9]\d*$/;
 const CONVERGENCE_RE = /^\[[1-9]\d*(?:x[1-9]\d*)*(?:,[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)?\]$/;
-const BSPLINE_RE = /^\[[0-9.x,+-eE]+\]$/;
+const BSPLINE_RE = /^\[\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)*(?:,\d+)?\]$/;
 const HISTOGRAM_RE = /^\[[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?:,[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?){0,2}\]$/;
 
 function niftiExt(path: string): ".nii" | ".nii.gz" | undefined {
-  const lower = path.toLowerCase();
-  if (lower.endsWith(".nii.gz")) return ".nii.gz";
-  if (lower.endsWith(".nii")) return ".nii";
+  if (path.endsWith(".nii.gz")) return ".nii.gz";
+  if (path.endsWith(".nii")) return ".nii";
   return undefined;
 }
 
 function parseBoolFlag(value: string): "0" | "1" | undefined {
-  const lower = value.toLowerCase();
-  if (lower === "1" || lower === "true") return "1";
-  if (lower === "0" || lower === "false") return "0";
+  if (value === "1") return "1";
+  if (value === "0") return "0";
   return undefined;
 }
 
@@ -91,8 +92,10 @@ function parseOutputSpec(raw: string): { output: string; outputExt: ".nii" | ".n
   if (!raw) return undefined;
   if (raw.startsWith("[")) {
     if (!raw.endsWith("]")) return undefined;
-    const parts = raw.slice(1, -1).split(",").map((p) => p.trim());
+    const parts = raw.slice(1, -1).split(",");
     if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+    // ANTs does not trim spaces around the comma; reject whitespace so paths cannot diverge.
+    if (/\s/.test(parts[0]) || /\s/.test(parts[1])) return undefined;
     const outputExt = niftiExt(parts[0]);
     const biasExt = niftiExt(parts[1]);
     if (!outputExt || !biasExt) return undefined;
@@ -119,21 +122,11 @@ export function parseN4BiasFieldCorrectionArgs(args: readonly string[]): ParsedN
   const extraArgs: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
-    const raw = args[i];
-    if (!raw.startsWith("-")) return undefined;
-
-    let flag = raw;
-    let inlineValue: string | undefined;
-    if (raw.startsWith("--")) {
-      const eq = raw.indexOf("=");
-      if (eq > 2) {
-        flag = raw.slice(0, eq);
-        inlineValue = raw.slice(eq + 1);
-      }
-    }
+    const flag = args[i];
+    // ANTs CLI parser does not accept `--flag=value`; fall back so container remains authoritative.
+    if (!flag.startsWith("-") || flag.includes("=")) return undefined;
 
     const nextValue = (): string | undefined => {
-      if (inlineValue !== undefined) return inlineValue;
       if (i + 1 >= args.length) return undefined;
       return args[++i];
     };
@@ -211,39 +204,27 @@ export function parseN4BiasFieldCorrectionArgs(args: readonly string[]): ParsedN
       }
       case "-r":
       case "--rescale-intensities": {
-        if (inlineValue !== undefined) {
-          const parsed = parseBoolFlag(inlineValue);
-          if (!parsed) return undefined;
-          extraArgs.push("-r", parsed);
+        const peek = args[i + 1];
+        if (peek === undefined || peek.startsWith("-")) {
+          extraArgs.push("-r", "1");
         } else {
-          const peek = args[i + 1];
-          if (peek === undefined || peek.startsWith("-")) {
-            extraArgs.push("-r", "1");
-          } else {
-            const parsed = parseBoolFlag(peek);
-            if (!parsed) return undefined;
-            i++;
-            extraArgs.push("-r", parsed);
-          }
+          const parsed = parseBoolFlag(peek);
+          if (!parsed) return undefined;
+          i++;
+          extraArgs.push("-r", parsed);
         }
         break;
       }
       case "-v":
       case "--verbose": {
-        if (inlineValue !== undefined) {
-          const parsed = parseBoolFlag(inlineValue);
-          if (!parsed) return undefined;
-          extraArgs.push("-v", parsed);
+        const peek = args[i + 1];
+        if (peek === undefined || peek.startsWith("-")) {
+          extraArgs.push("-v", "1");
         } else {
-          const peek = args[i + 1];
-          if (peek === undefined || peek.startsWith("-")) {
-            extraArgs.push("-v", "1");
-          } else {
-            const parsed = parseBoolFlag(peek);
-            if (!parsed) return undefined;
-            i++;
-            extraArgs.push("-v", parsed);
-          }
+          const parsed = parseBoolFlag(peek);
+          if (!parsed) return undefined;
+          i++;
+          extraArgs.push("-v", parsed);
         }
         break;
       }
