@@ -537,7 +537,13 @@ export async function refreshLiveWebappsCatalog(
     if (jsonRes.ok) {
       const body = await readBoundedTextResponse(jsonRes);
       if (!body.ok) return body;
-      parsed = parseWebappsCatalogJson(body.text, bundledApps);
+      const contentType = (jsonRes.headers.get("content-type") ?? "").toLowerCase();
+      const trimmed = body.text.trimStart();
+      if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+        parsed = parseWebappsCatalogHtml(body.text, bundledApps);
+      } else {
+        parsed = parseWebappsCatalogJson(body.text, bundledApps);
+      }
     } else if (jsonRes.status === 404) {
       tryHtmlFallback = true;
     } else {
