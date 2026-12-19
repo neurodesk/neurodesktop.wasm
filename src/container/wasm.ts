@@ -1,5 +1,6 @@
 import type { HostCommand } from "unkernel";
 import { antsApplyTransforms } from "./ants-wasm.ts";
+import { n4BiasFieldCorrection } from "./n4-wasm.ts";
 import {
   WASM_UNSUPPORTED,
   workspacePath,
@@ -198,7 +199,7 @@ const dcm2niix: WasmTool = {
 };
 
 /** The WebAssembly builds the Modules shell can use. */
-export const wasmTools: WasmTool[] = [niimath, dcm2niix, antsApplyTransforms];
+export const wasmTools: WasmTool[] = [niimath, dcm2niix, antsApplyTransforms, n4BiasFieldCorrection];
 
 /**
  * `_wasm <command> <manifest> [args…]`: runs a command's WebAssembly build.

@@ -48,7 +48,7 @@ components that carry corresponding-source obligations.
 
 - **JupyterLite / JupyterLab / `@codingame/monaco-vscode-api`**: BSD-3-Clause / MIT.
 - **`@niivue/niivue`, `@niivue/niimath`, `@niivue/dcm2niix`**: BSD-2-Clause / BSD-3-Clause.
-- **`@neurodesk/registration` (ANTs / ITK WebAssembly, fetched on demand)**: Apache-2.0 / BSD-3-Clause (pinned commit in `neurodesk/webapps`).
+- **`@neurodesk/registration` & `@neurodesk/n4` (ANTs / ITK WebAssembly, fetched on demand)**: Apache-2.0 / BSD-3-Clause (pinned commit in `neurodesk/webapps`).
 - **`sql.js`**: MIT (SQLite is Public Domain).
 - **`@xterm/xterm`, `codemirror`, `isomorphic-git`, `@noble/hashes`, `idb`, `dompurify`**: MIT / Apache-2.0 / MPL-2.0.
 - **Self-hosted `Pyodide` & `Transformers.js` / `ONNX Runtime Web`** (optional): MPL-2.0 / Apache-2.0 / MIT.
