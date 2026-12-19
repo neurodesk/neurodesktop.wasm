@@ -126,7 +126,7 @@ function parseTransformSpec(raw: string): ParsedTransformArg | undefined {
 export function parseAntsApplyTransformsArgs(args: readonly string[]): ParsedAntsApplyTransformsArgs | undefined {
   if (args.length === 0) return undefined;
 
-  let dim = 3;
+  let dim: number | undefined;
   let input: string | undefined;
   let reference: string | undefined;
   let output: string | undefined;
@@ -341,6 +341,15 @@ class AntsWorker {
           log: [],
         });
       };
+      worker.onmessageerror = () => {
+        signal.removeEventListener("abort", abort);
+        terminate();
+        resolve({
+          id,
+          unavailable: "The ANTs worker returned an unreadable message",
+          log: [],
+        });
+      };
       const message: AntsWorkerRequest = { id, ...request };
       const transfers: ArrayBuffer[] = [
         request.fixed.buffer as ArrayBuffer,
@@ -446,11 +455,14 @@ export function createAntsApplyTransformsTool(executor: AntsApplyExecutor = defa
       }
 
       const exitCode = reply.exitCode ?? 1;
-      const outputs = new Map<string, Uint8Array>();
-      if (exitCode === 0 && reply.output) {
-        outputs.set(outputPath, reply.output);
+      if (exitCode !== 0 || !reply.output) {
+        // Let the real container be authoritative on non-zero WASM exits (e.g. extreme -f fill or exotic transform subtypes).
+        await stderr(`antsApplyTransforms (WebAssembly) exited with status ${exitCode}. Falling back to container.\n`);
+        return undefined;
       }
-      return { exitCode, outputs };
+      const outputs = new Map<string, Uint8Array>();
+      outputs.set(outputPath, reply.output);
+      return { exitCode: 0, outputs };
     },
   };
 }

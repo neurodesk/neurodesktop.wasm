@@ -4,12 +4,17 @@
  * reverse-WASM adapter (`src/container/ants-wasm.ts`) against live CVMFS
  * `ants_arm64_2.6.5_20261012` in Unkernel.
  *
+ * Asserts NIfTI header equality (dim, pixdim, datatype, qform/sform affine) and
+ * strict voxel tolerances across oblique images, non-zero fill, inverse transforms,
+ * and chained multi-transform composition.
+ *
  * Usage:
  *   node --experimental-wasm-jspi scripts/bench-ants-wasm-parity.ts
  *
  * Optional env:
  *   ANTS_WASM_DIR=/path/to/packages/registration/wasm  (otherwise fetches pinned URLs + verifies SHA-256)
  */
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -45,7 +50,8 @@ async function loadPinned(asset: PinnedWasmAsset, localName: string): Promise<Ui
   return bytes;
 }
 
-function makeSyntheticNifti3D(nx: number, ny: number, nz: number, shiftX: number): Uint8Array {
+/** Creates an oblique 3D float32 NIfTI (.nii.gz) rotated 15 deg in XY with non-zero origin. */
+function makeObliqueNifti3D(nx: number, ny: number, nz: number, shiftX: number): Uint8Array {
   const header = new Uint8Array(352);
   const dv = new DataView(header.buffer);
   dv.setInt32(0, 348, true);
@@ -62,11 +68,26 @@ function makeSyntheticNifti3D(nx: number, ny: number, nz: number, shiftX: number
   dv.setFloat32(88, 2.0, true);
   dv.setFloat32(108, 352.0, true);
   dv.setFloat32(112, 1.0, true);
-  dv.setInt16(252, 1, true);
-  dv.setInt16(254, 1, true);
-  dv.setFloat32(280, 2.0, true);
-  dv.setFloat32(296, 2.0, true);
-  dv.setFloat32(312, 2.0, true);
+  const theta = (15 * Math.PI) / 180;
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  dv.setInt16(252, 0, true); // qform_code = 0 (use oblique sform)
+  dv.setInt16(254, 1, true); // sform_code = 1
+  // srow_x
+  dv.setFloat32(280, 2.0 * c, true);
+  dv.setFloat32(284, -2.0 * s, true);
+  dv.setFloat32(288, 0.0, true);
+  dv.setFloat32(292, -10.0, true);
+  // srow_y
+  dv.setFloat32(296, 2.0 * s, true);
+  dv.setFloat32(300, 2.0 * c, true);
+  dv.setFloat32(304, 0.0, true);
+  dv.setFloat32(308, -12.0, true);
+  // srow_z
+  dv.setFloat32(312, 0.0, true);
+  dv.setFloat32(316, 0.0, true);
+  dv.setFloat32(320, 2.0, true);
+  dv.setFloat32(324, -8.0, true);
   header.set(new TextEncoder().encode("n+1\0"), 344);
 
   const voxels = new Float32Array(nx * ny * nz);
@@ -87,19 +108,48 @@ function makeSyntheticNifti3D(nx: number, ny: number, nz: number, shiftX: number
   return gzipSync(raw);
 }
 
-function parseNiftiFloat(gz: Uint8Array): { datatype: number; data: Float32Array | Float64Array } {
+interface ParsedNifti {
+  dim: number[];
+  pixdim: number[];
+  datatype: number;
+  qformCode: number;
+  sformCode: number;
+  srow: number[];
+  data: Float32Array | Float64Array;
+}
+
+function parseNiftiFloat(gz: Uint8Array): ParsedNifti {
   const raw = gz[0] === 0x1f && gz[1] === 0x8b ? gunzipSync(gz) : gz;
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const dim = Array.from({ length: 8 }, (_, i) => dv.getInt16(40 + i * 2, true));
+  const pixdim = Array.from({ length: 8 }, (_, i) => dv.getFloat32(76 + i * 4, true));
   const datatype = dv.getInt16(70, true);
+  const qformCode = dv.getInt16(252, true);
+  const sformCode = dv.getInt16(254, true);
+  const srow = Array.from({ length: 12 }, (_, i) => dv.getFloat32(280 + i * 4, true));
   const voxOffset = Math.round(dv.getFloat32(108, true));
   const payload = raw.slice(voxOffset);
-  if (datatype === 16) return { datatype, data: new Float32Array(payload.buffer) };
-  if (datatype === 64) return { datatype, data: new Float64Array(payload.buffer) };
+  if (datatype === 16) return { dim, pixdim, datatype, qformCode, sformCode, srow, data: new Float32Array(payload.buffer) };
+  if (datatype === 64) return { dim, pixdim, datatype, qformCode, sformCode, srow, data: new Float64Array(payload.buffer) };
   throw new Error(`Unexpected NIfTI datatype ${datatype}`);
 }
 
+function assertHeaderParity(w: ParsedNifti, r: ParsedNifti, label: string): void {
+  assert.equal(w.datatype, 16, `${label}: WASM datatype must be DT_FLOAT32 (16)`);
+  assert.equal(r.datatype, 16, `${label}: container --float 1 datatype must be DT_FLOAT32 (16)`);
+  assert.deepEqual(w.dim.slice(0, 5), r.dim.slice(0, 5), `${label}: NIfTI dim mismatch`);
+  assert.equal(w.qformCode, r.qformCode, `${label}: qform_code mismatch`);
+  assert.equal(w.sformCode, r.sformCode, `${label}: sform_code mismatch`);
+  for (let i = 1; i <= 3; i++) {
+    assert.ok(Math.abs(w.pixdim[i] - r.pixdim[i]) <= 1e-5, `${label}: pixdim[${i}] mismatch (${w.pixdim[i]} vs ${r.pixdim[i]})`);
+  }
+  for (let i = 0; i < 12; i++) {
+    assert.ok(Math.abs(w.srow[i] - r.srow[i]) <= 1e-4, `${label}: srow[${i}] mismatch (${w.srow[i]} vs ${r.srow[i]})`);
+  }
+}
+
 function compareArrays(a: ArrayLike<number>, b: ArrayLike<number>) {
-  if (a.length !== b.length) throw new Error(`Length mismatch: ${a.length} vs ${b.length}`);
+  assert.equal(a.length, b.length, `Voxel count mismatch: ${a.length} vs ${b.length}`);
   let maxAbsDiff = 0;
   let sumSq = 0;
   for (let i = 0; i < a.length; i++) {
@@ -197,17 +247,28 @@ async function createNodeExecutor() {
 async function main() {
   const workspace = new MemoryFs();
   const ws = new MemoryFsWorkspace(workspace);
-  workspace.writeFile("/fixed.nii.gz", makeSyntheticNifti3D(24, 24, 24, 0));
-  workspace.writeFile("/moving.nii.gz", makeSyntheticNifti3D(24, 24, 24, 2.5));
-  const txTxt = [
+  workspace.writeFile("/fixed.nii.gz", makeObliqueNifti3D(24, 24, 24, 0));
+  workspace.writeFile("/moving.nii.gz", makeObliqueNifti3D(24, 24, 24, 2.5));
+  // Transform 1: translation (+3, -1, 0.5) mm
+  const tx1 = [
     "#Insight Transform File V1.0",
     "#Transform 0",
     "Transform: AffineTransform_double_3_3",
-    "Parameters: 1 0 0 0 1 0 0 0 1 3 0 0",
-    "FixedParameters: 24 24 24",
+    "Parameters: 1 0 0 0 1 0 0 0 1 3 -1 0.5",
+    "FixedParameters: 14 12 16",
     "",
   ].join("\n");
-  workspace.writeFile("/shift.txt", new TextEncoder().encode(txTxt));
+  // Transform 2: anisotropic scale + small shear (non-commuting with tx1 to verify transform order)
+  const tx2 = [
+    "#Insight Transform File V1.0",
+    "#Transform 0",
+    "Transform: AffineTransform_double_3_3",
+    "Parameters: 1.04 0.03 0 -0.02 0.97 0 0 0 1.02 -1.5 2 0",
+    "FixedParameters: 14 12 16",
+    "",
+  ].join("\n");
+  workspace.writeFile("/shift1.txt", new TextEncoder().encode(tx1));
+  workspace.writeFile("/shift2.txt", new TextEncoder().encode(tx2));
 
   const executor = await createNodeExecutor();
   const tool = createAntsApplyTransformsTool(executor);
@@ -220,18 +281,25 @@ async function main() {
   const signal = AbortSignal.timeout(300_000);
   try {
     const builds = (await runtime.tools()).get("ants");
-    const build = builds?.find((b) => b.version === "2.6.5") ?? builds?.[0];
-    if (!build) throw new Error("No arm64 ANTs build found on CVMFS");
+    const build = builds?.find((b) => b.version === "2.6.5");
+    if (!build) throw new Error("Exact arm64 ANTs 2.6.5 build not found on CVMFS");
     console.log(`Live container build: ${build.id} (CVMFS rev=${runtime.cvmfs.snapshot.revision})`);
 
-    const cases: { name: string; args: string[] }[] = [
+    const cases: { name: string; args: string[]; maxAllowedDiff: number }[] = [
       {
-        name: "Linear (--float 1, forward)",
-        args: ["-d", "3", "-i", "moving.nii.gz", "-r", "fixed.nii.gz", "-o", "out_lin.nii.gz", "-t", "shift.txt", "-n", "Linear", "--float", "1"],
+        name: "Oblique Linear (--float 1, fill=-5.5, forward)",
+        args: ["-d", "3", "-i", "moving.nii.gz", "-r", "fixed.nii.gz", "-o", "out_lin.nii.gz", "-t", "shift1.txt", "-n", "Linear", "-f", "-5.5", "--float", "1"],
+        maxAllowedDiff: 1e-4,
       },
       {
-        name: "NearestNeighbor (--float 1, inverse)",
-        args: ["-d", "3", "-i", "moving.nii.gz", "-r", "fixed.nii.gz", "-o", "out_nn.nii.gz", "-t", "[shift.txt,1]", "-n", "NearestNeighbor", "--float", "1"],
+        name: "Oblique NearestNeighbor (--float 1, inverse)",
+        args: ["-d", "3", "-i", "moving.nii.gz", "-r", "fixed.nii.gz", "-o", "out_nn.nii.gz", "-t", "[shift1.txt,1]", "-n", "NearestNeighbor", "--float", "1"],
+        maxAllowedDiff: 0,
+      },
+      {
+        name: "Chained non-commuting transforms (-t shift2 -t [shift1,1], Linear)",
+        args: ["-d", "3", "-i", "moving.nii.gz", "-r", "fixed.nii.gz", "-o", "out_chain.nii.gz", "-t", "shift2.txt", "-t", "[shift1.txt,1]", "-n", "Linear", "-f", "7.25", "--float", "1"],
+        maxAllowedDiff: 1e-4,
       },
     ];
 
@@ -252,25 +320,28 @@ async function main() {
         signal,
       });
       const wasmMs = performance.now() - t0;
-      if (!wasmRes || wasmRes.exitCode !== 0) throw new Error(`WASM failed for ${c.name}`);
+      assert.ok(wasmRes && wasmRes.exitCode === 0, `WASM failed for ${c.name}`);
       const outKey = c.args[c.args.indexOf("-o") + 1];
       const wasmBytes = wasmRes.outputs.get(outKey);
-      if (!wasmBytes) throw new Error(`WASM produced no output for ${c.name}`);
+      assert.ok(wasmBytes, `WASM produced no output for ${c.name}`);
 
       const c0 = performance.now();
       const containerRes = await runtime.run(build.id, ["antsApplyTransforms", ...c.args], signal);
       const containerMs = performance.now() - c0;
-      if (containerRes.exitCode !== 0) {
-        throw new Error(`Container failed (${containerRes.exitCode}): ${containerRes.stderr}`);
-      }
+      assert.equal(containerRes.exitCode, 0, `Container failed (${containerRes.exitCode}): ${containerRes.stderr}`);
       const refBytes = workspace.readFile(`/${outKey}`);
 
       const w = parseNiftiFloat(wasmBytes);
       const r = parseNiftiFloat(refBytes);
+      assertHeaderParity(w, r, c.name);
       const diff = compareArrays(w.data, r.data);
+      assert.ok(
+        diff.maxAbsDiff <= c.maxAllowedDiff,
+        `${c.name}: maxAbsDiff ${diff.maxAbsDiff} exceeded tolerance ${c.maxAllowedDiff}`,
+      );
       console.log(
         `[PASS] ${c.name}: wasm=${wasmMs.toFixed(1)} ms vs container_warm=${containerMs.toFixed(1)} ms ` +
-          `(${(containerMs / wasmMs).toFixed(1)}x) | dtype=${w.datatype}/${r.datatype} | ` +
+          `(${(containerMs / wasmMs).toFixed(1)}x) | header=exact | dtype=${w.datatype}/${r.datatype} | ` +
           `maxAbsDiff=${diff.maxAbsDiff.toExponential(2)} rmse=${diff.rmse.toExponential(2)}`,
       );
     }

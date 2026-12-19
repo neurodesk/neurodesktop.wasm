@@ -184,6 +184,7 @@ test("parseAntsApplyTransformsArgs rejects unsupported flags, float64 default, a
   const base = ["-d", "3", "-i", "m.nii.gz", "-r", "r.nii.gz", "-o", "o.nii.gz", "-t", "a.mat"];
   const rejectedCases: [string, string[]][] = [
     ["omitted --float (upstream ANTs defaults to float64)", base],
+    ["omitted -d (upstream ANTs infers dimensionality from image header)", ["-i", "m.nii.gz", "-r", "r.nii.gz", "-o", "o.nii.gz", "-t", "a.mat", "--float", "1"]],
     ["--float 0", [...base, "--float", "0"]],
     ["--float false", [...base, "--float", "false"]],
     ["--float=0", [...base, "--float=0"]],
@@ -314,7 +315,7 @@ test("unsupported args, paths outside /data, missing files, and unavailable runt
   assert.match(offlineRes.stderr, /unavailable.*Falling back to container/i);
   assert.deepEqual(ws.writes, [], "zero files must be written when WASM runtime is unavailable");
 
-  // 6. Non-zero ANTs exit writes zero outputs and no manifest
+  // 6. Non-zero ANTs exit falls back cleanly to the container with zero outputs written
   const failTool = createAntsApplyTransformsTool(async () => ({
     exitCode: 1,
     log: [["stderr", "Transform has no inverse"]],
@@ -322,8 +323,9 @@ test("unsupported args, paths outside /data, missing files, and unavailable runt
   const failRes = await runViaHostCommand(ws, failTool, [
     "-d", "3", "-i", "mov.nii.gz", "-r", "ref.nii.gz", "-o", "out.nii.gz", "-t", "[aff.mat,1]", "--float", "1",
   ]);
-  assert.equal(failRes.exitCode, 1);
+  assert.equal(failRes.exitCode, WASM_UNSUPPORTED);
   assert.match(failRes.stderr, /Transform has no inverse/);
+  assert.match(failRes.stderr, /Falling back to container/i);
   assert.deepEqual(ws.writes, [], "zero files must be written on non-zero exit");
 });
 
