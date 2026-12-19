@@ -4,6 +4,7 @@ export type { WebappEntry, WebappHardware };
 
 export const WEBAPPS_ORIGIN = "https://webapps.neurodesk.org";
 export const WEBAPPS_URL = `${WEBAPPS_ORIGIN}/`;
+export const WEBAPPS_CATALOG_JSON_URL = `${WEBAPPS_ORIGIN}/catalog.json`;
 export const WEBAPPS_CACHE_KEY = "neurodesk.webapps.catalog.v1";
 export const WEBAPPS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const MIN_LIVE_WEBAPPS = 30;
@@ -46,6 +47,8 @@ export function hardwareLabel(hw: WebappHardware): string {
       return "Needs WebGPU";
     case "webgpu-optional":
       return "WebGPU optional";
+    case "webgl-required":
+      return "Needs WebGL";
     default:
       return "CPU / No GPU needed";
   }
@@ -224,7 +227,6 @@ export function normalizeParsedWebappCards(
       keywords,
     };
     if (base?.handoff) entry.handoff = base.handoff;
-    if (base?.experimental) entry.experimental = true;
 
     byId.set(id, entry);
   }
@@ -288,6 +290,120 @@ export function parseWebappsCatalogHtml(
   return normalizeParsedWebappCards(rawCards, bundledFallback);
 }
 
+const VALID_HARDWARE_VALUES = new Set<WebappHardware>([
+  "cpu",
+  "webgl-required",
+  "webgpu-optional",
+  "webgpu-required",
+]);
+
+function cleanUniqueStrings(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Parses and validates the versioned machine-readable `/catalog.json` emitted by
+ * `webapps.neurodesk.org`. Enforces schemaVersion === 1, strict same-origin
+ * `https://webapps.neurodesk.org/<slug>/` links, deduplication, and atomic minimum count.
+ */
+export function parseWebappsCatalogJson(
+  rawText: string,
+  bundledFallback: readonly WebappEntry[] = [],
+  minApps: number = MIN_LIVE_WEBAPPS,
+): ParseWebappsResult {
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    return { ok: false, error: "Catalog JSON was empty." };
+  }
+  if (rawText.length > MAX_CATALOG_HTML_BYTES) {
+    return {
+      ok: false,
+      error: `Catalog JSON exceeded ${MAX_CATALOG_HTML_BYTES} byte limit.`,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "Catalog JSON was malformed." };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "Catalog JSON root must be an object." };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) {
+    return { ok: false, error: `Unsupported catalog JSON schemaVersion: ${String(obj.schemaVersion)}.` };
+  }
+  if (!Array.isArray(obj.apps)) {
+    return { ok: false, error: "Catalog JSON is missing an `apps` array." };
+  }
+
+  const bundledById = new Map<string, WebappEntry>();
+  for (const entry of bundledFallback) bundledById.set(entry.id, entry);
+
+  const byId = new Map<string, WebappEntry>();
+  for (const item of obj.apps) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const id = typeof r.id === "string" ? r.id.trim().toLowerCase() : "";
+    if (!APP_ID_RE.test(id) || byId.has(id)) continue;
+
+    const url = typeof r.url === "string" ? validateWebappUrl(r.url) : null;
+    if (!url) continue;
+
+    const title = typeof r.title === "string" ? r.title.trim() : "";
+    const description = typeof r.description === "string" ? r.description.trim() : "";
+    if (!title || !description) continue;
+
+    const base = bundledById.get(id);
+    const hwCandidate = typeof r.hardware === "string" ? (r.hardware as WebappHardware) : undefined;
+    const hardware: WebappHardware =
+      hwCandidate && VALID_HARDWARE_VALUES.has(hwCandidate) ? hwCandidate : (base?.hardware ?? "cpu");
+
+    const entry: WebappEntry = {
+      id,
+      title,
+      description,
+      url,
+      categories: cleanUniqueStrings(r.categories),
+      inputs: cleanUniqueStrings(r.inputs),
+      modalities: cleanUniqueStrings(r.modalities),
+      anatomy: cleanUniqueStrings(r.anatomy),
+      hardware,
+      remoteCompute: r.remoteCompute === true,
+      hasCli: r.hasCli === true,
+      keywords: cleanUniqueStrings(r.keywords),
+    };
+    if (typeof r.handoff === "string" && r.handoff.trim()) {
+      entry.handoff = r.handoff.trim();
+    } else if (base?.handoff) {
+      entry.handoff = base.handoff;
+    }
+    byId.set(id, entry);
+  }
+
+  const apps = [...byId.values()].sort((a, b) =>
+    a.title.localeCompare(b.title, "en", { sensitivity: "base" }),
+  );
+  if (apps.length < minApps) {
+    return {
+      ok: false,
+      error: `Live catalog JSON returned only ${apps.length} valid Neurodesk webapps (expected at least ${minApps}).`,
+    };
+  }
+  return { ok: true, apps };
+}
+
 export interface WebappsCatalogState {
   apps: readonly WebappEntry[];
   source: "bundled" | "cached" | "live";
@@ -307,6 +423,7 @@ function isValidCachedEntry(raw: unknown): raw is WebappEntry {
   if (typeof r.url !== "string" || !validateWebappUrl(r.url)) return false;
   if (
     r.hardware !== "cpu"
+    && r.hardware !== "webgl-required"
     && r.hardware !== "webgpu-optional"
     && r.hardware !== "webgpu-required"
   ) {
@@ -322,6 +439,61 @@ function isValidCachedEntry(raw: unknown): raw is WebappEntry {
     return false;
   }
   return true;
+}
+
+async function readBoundedTextResponse(
+  res: Response,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const contentLength = Number(res.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_CATALOG_HTML_BYTES) {
+    return {
+      ok: false,
+      error: "Catalog response exceeded size limit. Using bundled catalog.",
+    };
+  }
+
+  try {
+    if (res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      const parts: string[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_CATALOG_HTML_BYTES) {
+              await reader.cancel().catch(() => {});
+              return {
+                ok: false,
+                error: "Catalog response exceeded size limit. Using bundled catalog.",
+              };
+            }
+            parts.push(decoder.decode(value, { stream: true }));
+          }
+        }
+        parts.push(decoder.decode());
+        return { ok: true, text: parts.join("") };
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const text = await res.text();
+    if (new TextEncoder().encode(text).byteLength > MAX_CATALOG_HTML_BYTES) {
+      return {
+        ok: false,
+        error: "Catalog response exceeded size limit. Using bundled catalog.",
+      };
+    }
+    return { ok: true, text };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Failed to read catalog response (${err instanceof Error ? err.message : String(err)}).`,
+    };
+  }
 }
 
 export function loadInitialWebappsCatalog(bundledApps: readonly WebappEntry[]): WebappsCatalogState {
@@ -349,15 +521,41 @@ export async function refreshLiveWebappsCatalog(
   bundledApps: readonly WebappEntry[],
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ ok: true; state: WebappsCatalogState } | { ok: false; error: string }> {
-  let res: Response;
+  const fetchOpts = (): RequestInit => ({
+    method: "GET",
+    mode: "cors",
+    credentials: "omit",
+    cache: "no-cache",
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  let parsed: ParseWebappsResult | null = null;
+  let tryHtmlFallback = false;
+
   try {
-    res = await fetchImpl(WEBAPPS_URL, {
-      method: "GET",
-      mode: "cors",
-      credentials: "omit",
-      cache: "no-cache",
-      signal: AbortSignal.timeout(10_000),
-    });
+    const jsonRes = await fetchImpl(WEBAPPS_CATALOG_JSON_URL, fetchOpts());
+    if (jsonRes.ok) {
+      const body = await readBoundedTextResponse(jsonRes);
+      if (!body.ok) return body;
+      const contentType = (jsonRes.headers.get("content-type") ?? "").toLowerCase();
+      const trimmed = body.text.trimStart();
+      if (contentType.includes("text/html") || trimmed.startsWith("<")) {
+        const htmlParsed = parseWebappsCatalogHtml(body.text, bundledApps);
+        if (htmlParsed.ok) parsed = htmlParsed;
+        else tryHtmlFallback = true;
+      } else {
+        const jsonParsed = parseWebappsCatalogJson(body.text, bundledApps);
+        if (jsonParsed.ok) parsed = jsonParsed;
+        else tryHtmlFallback = true;
+      }
+    } else if (jsonRes.status === 404) {
+      tryHtmlFallback = true;
+    } else {
+      return {
+        ok: false,
+        error: `webapps.neurodesk.org returned HTTP ${jsonRes.status}. Using bundled catalog.`,
+      };
+    }
   } catch (err) {
     return {
       ok: false,
@@ -365,68 +563,29 @@ export async function refreshLiveWebappsCatalog(
     };
   }
 
-  if (!res.ok) {
-    return {
-      ok: false,
-      error: `webapps.neurodesk.org returned HTTP ${res.status}. Using bundled catalog.`,
-    };
-  }
-
-  const contentLength = Number(res.headers.get("content-length"));
-  if (Number.isFinite(contentLength) && contentLength > MAX_CATALOG_HTML_BYTES) {
-    return {
-      ok: false,
-      error: "Catalog response exceeded size limit. Using bundled catalog.",
-    };
-  }
-
-  let html: string;
-  try {
-    if (res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      const parts: string[] = [];
-      let totalBytes = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            totalBytes += value.byteLength;
-            if (totalBytes > MAX_CATALOG_HTML_BYTES) {
-              await reader.cancel().catch(() => {});
-              return {
-                ok: false,
-                error: "Catalog response exceeded size limit. Using bundled catalog.",
-              };
-            }
-            parts.push(decoder.decode(value, { stream: true }));
-          }
-        }
-        parts.push(decoder.decode());
-        html = parts.join("");
-      } finally {
-        reader.releaseLock();
-      }
-    } else {
-      html = await res.text();
-      if (new TextEncoder().encode(html).byteLength > MAX_CATALOG_HTML_BYTES) {
-        return {
-          ok: false,
-          error: "Catalog response exceeded size limit. Using bundled catalog.",
-        };
-      }
+  if (tryHtmlFallback) {
+    let res: Response;
+    try {
+      res = await fetchImpl(WEBAPPS_URL, fetchOpts());
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Could not reach webapps.neurodesk.org (${err instanceof Error ? err.message : String(err)}). Using bundled catalog.`,
+      };
     }
-  } catch (err) {
-    return {
-      ok: false,
-      error: `Failed to read catalog response (${err instanceof Error ? err.message : String(err)}).`,
-    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: `webapps.neurodesk.org returned HTTP ${res.status}. Using bundled catalog.`,
+      };
+    }
+    const body = await readBoundedTextResponse(res);
+    if (!body.ok) return body;
+    parsed = parseWebappsCatalogHtml(body.text, bundledApps);
   }
 
-  const parsed = parseWebappsCatalogHtml(html, bundledApps);
-  if (!parsed.ok) {
-    return { ok: false, error: `${parsed.error} Using bundled catalog.` };
+  if (!parsed || !parsed.ok) {
+    return { ok: false, error: `${parsed?.error ?? "Invalid catalog response."} Using bundled catalog.` };
   }
 
   const fetchedAt = Date.now();

@@ -17,9 +17,12 @@ import {
   loadInitialWebappsCatalog,
   MAX_CATALOG_HTML_BYTES,
   normalizeParsedWebappCards,
+  parseWebappsCatalogJson,
   refreshLiveWebappsCatalog,
   validateWebappUrl,
   WEBAPPS_CACHE_KEY,
+  WEBAPPS_CATALOG_JSON_URL,
+  WEBAPPS_URL,
 } from "../../jupyter/src/webapps-catalog.ts";
 import type { BridgeToolDescriptor } from "../../jupyter/src/bridge.ts";
 import { Workspace } from "../../src/app/files.ts";
@@ -632,12 +635,13 @@ test("Wave H3 Neurodesk Webapps catalog validation, deduplication, streaming cap
   // 10. Wave H3: Neurodesk Webapps catalog validation, dedupe, and compatibility
   // ---------------------------------------------------------------------------
   {
-    assert.ok(BUNDLED_WEBAPPS.length >= 50, `Expected >= 50 bundled Neurodesk webapps, got ${BUNDLED_WEBAPPS.length}`);
+    assert.ok(BUNDLED_WEBAPPS.length >= 80, `Expected >= 80 bundled Neurodesk webapps, got ${BUNDLED_WEBAPPS.length}`);
     const uniqueIds = new Set(BUNDLED_WEBAPPS.map((a) => a.id));
     assert.equal(uniqueIds.size, BUNDLED_WEBAPPS.length, "Bundled webapps must be deduplicated by id");
     for (const app of BUNDLED_WEBAPPS) {
       assert.equal(validateWebappUrl(app.url), app.url, `Bundled webapp URL must pass strict validation: ${app.url}`);
       assert.ok(!app.url.includes("sciget.org"), `Neurodesk catalog must not contain sciget.org URLs: ${app.url}`);
+      assert.equal("experimental" in app, false, `Bundled webapp must omit experimental flag: ${app.id}`);
     }
     const sct = BUNDLED_WEBAPPS.find((a) => a.id === "spinalcordtoolbox");
     assert.ok(sct, "Spinal Cord Toolbox must be in bundled catalog");
@@ -750,6 +754,93 @@ test("Wave H3 Neurodesk Webapps catalog validation, deduplication, streaming cap
     assert.equal(oversizedRes.ok, false, "Oversized streaming HTML without Content-Length must fail");
     assert.equal(streamCancelled, true, "Oversized streaming HTML reader must be cancelled early");
     assert.ok(chunksPulled <= Math.ceil(MAX_CATALOG_HTML_BYTES / 200_000) + 2, `Pulled too many chunks: ${chunksPulled}`);
+
+    // Machine-readable /catalog.json parsing: validates schemaVersion, URLs, dedupe, and minimum count
+    const jsonApps = Array.from({ length: 32 }, (_, idx) => ({
+      id: idx === 0 ? "spinalcordtoolbox" : `json-app-${idx}`,
+      title: idx === 0 ? "Spinal Cord Toolbox" : `JSON App ${idx}`,
+      description: `JSON description ${idx}`,
+      url: idx === 0 ? "https://webapps.neurodesk.org/sct/" : `https://webapps.neurodesk.org/json-app-${idx}/`,
+      categories: ["segmentation"],
+      inputs: ["nifti"],
+      modalities: ["mri"],
+      anatomy: ["brain"],
+      hardware: "cpu",
+      remoteCompute: idx === 0,
+      hasCli: idx === 0,
+      handoff: "nifti",
+      keywords: ["test"],
+      experimental: true,
+    }));
+    jsonApps.push({
+      id: "evil-json",
+      title: "Evil JSON",
+      description: "Off-origin",
+      url: "https://mskapps.sciget.org/evil/",
+      categories: ["segmentation"],
+      inputs: ["nifti"],
+      modalities: ["mri"],
+      anatomy: ["brain"],
+      hardware: "cpu",
+      remoteCompute: false,
+      hasCli: false,
+      handoff: "nifti",
+      keywords: [],
+      experimental: false,
+    });
+    const parsedJson = parseWebappsCatalogJson(JSON.stringify({ schemaVersion: 1, apps: jsonApps }), BUNDLED_WEBAPPS);
+    assert.equal(parsedJson.ok, true);
+    if (parsedJson.ok) {
+      assert.equal(parsedJson.apps.length, 32, "JSON parser must drop off-origin entries");
+      assert.equal("experimental" in parsedJson.apps[0], false, "JSON parser must never propagate experimental");
+    }
+    assert.equal(parseWebappsCatalogJson(JSON.stringify({ schemaVersion: 2, apps: jsonApps })).ok, false, "Unsupported schemaVersion must fail");
+
+    // Live refresh prefers /catalog.json over HTML scraping
+    const requestedUrls: string[] = [];
+    const jsonFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url === WEBAPPS_CATALOG_JSON_URL) {
+        return new Response(JSON.stringify({ schemaVersion: 1, apps: jsonApps }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fallback fetch to ${url}`);
+    };
+    const liveJsonRes = await refreshLiveWebappsCatalog(BUNDLED_WEBAPPS, jsonFetch);
+    assert.equal(liveJsonRes.ok, true, "Live refresh must succeed from /catalog.json");
+    assert.deepEqual(requestedUrls, [WEBAPPS_CATALOG_JSON_URL]);
+
+    // Live refresh falls back to landing-page HTML when /catalog.json returns 404
+    const fallbackUrls: string[] = [];
+    const fallbackFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fallbackUrls.push(url);
+      if (url === WEBAPPS_CATALOG_JSON_URL) return new Response("Not Found", { status: 404 });
+      return new Response("<html></html>", { status: 200 });
+    };
+    const fallbackRes = await refreshLiveWebappsCatalog(BUNDLED_WEBAPPS, fallbackFetch);
+    assert.equal(fallbackRes.ok, false);
+    assert.deepEqual(fallbackUrls, [WEBAPPS_CATALOG_JSON_URL, WEBAPPS_URL]);
+
+    // Live refresh also falls back to landing-page HTML on unsupported schemaVersion (e.g. v2)
+    const v2FallbackUrls: string[] = [];
+    const v2Fetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      v2FallbackUrls.push(url);
+      if (url === WEBAPPS_CATALOG_JSON_URL) {
+        return new Response(JSON.stringify({ schemaVersion: 2, apps: jsonApps }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+    };
+    const v2FallbackRes = await refreshLiveWebappsCatalog(BUNDLED_WEBAPPS, v2Fetch);
+    assert.equal(v2FallbackRes.ok, false);
+    assert.deepEqual(v2FallbackUrls, [WEBAPPS_CATALOG_JSON_URL, WEBAPPS_URL]);
 
     // Corrupted/legacy localStorage entry missing modalities/anatomy/keywords must be rejected cleanly
     const prevLs = (globalThis as Record<string, unknown>).localStorage;

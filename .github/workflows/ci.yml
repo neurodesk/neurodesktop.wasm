@@ -56,6 +56,7 @@ jobs:
         run: |
           npm --prefix jupyter run check
           npm run check
+          node scripts/sync-webapps-catalog.mjs --check
           npm run smoke:memory-fs
           npm run smoke:cache
           npm run smoke:archive
