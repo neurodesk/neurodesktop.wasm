@@ -36,10 +36,18 @@ export function createDiagnosticsSection(): HTMLDetailsElement {
   copyBtn.style.cssText = BTN_CSS;
   copyBtn.disabled = true;
 
+  const licensesLink = document.createElement("a");
+  licensesLink.href = "../../licenses/THIRD_PARTY_LICENSES.md";
+  licensesLink.target = "_blank";
+  licensesLink.rel = "noopener noreferrer";
+  licensesLink.textContent = "Licenses ↗";
+  licensesLink.title = "View MIT and third-party GPL-2.0 license notices";
+  licensesLink.style.cssText = `${BTN_CSS}text-decoration:none;display:inline-flex;align-items:center;`;
+
   const copyNote = document.createElement("span");
   copyNote.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
 
-  actions.append(refreshBtn, copyBtn, copyNote);
+  actions.append(refreshBtn, copyBtn, licensesLink, copyNote);
 
   const output = document.createElement("pre");
   output.className = "nd-diagnostics-output";

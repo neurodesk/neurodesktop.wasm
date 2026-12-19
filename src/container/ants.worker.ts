@@ -57,20 +57,31 @@ async function verifyAsset(asset: PinnedWasmAsset, bytes: Uint8Array): Promise<b
   return toHex(digest) === asset.sha256;
 }
 
-async function loadPinnedAsset(asset: PinnedWasmAsset): Promise<Uint8Array> {
-  let cache: Cache | undefined;
+async function pruneStaleCache(cache: Cache): Promise<void> {
   try {
-    if (typeof caches !== "undefined") {
-      cache = await caches.open(ANTS_WASM_CACHE_NAME);
+    const keep = new Set([ANTS_WASM_ASSETS.module.url, ANTS_WASM_ASSETS.wasm.url]);
+    for (const req of await cache.keys()) {
+      if (!keep.has(req.url)) {
+        await cache.delete(req).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore non-fatal cache cleanup errors.
+  }
+}
+
+async function loadPinnedAsset(asset: PinnedWasmAsset, cache: Cache | undefined): Promise<Uint8Array> {
+  if (cache) {
+    try {
       const cached = await cache.match(asset.url);
       if (cached && cached.ok) {
         const bytes = new Uint8Array(await cached.arrayBuffer());
         if (await verifyAsset(asset, bytes)) return bytes;
         await cache.delete(asset.url).catch(() => {});
       }
+    } catch {
+      // Fall through to network fetch.
     }
-  } catch {
-    cache = undefined;
   }
 
   const response = await fetch(asset.url, { mode: "cors", credentials: "omit" });
@@ -101,10 +112,20 @@ async function loadPinnedAsset(asset: PinnedWasmAsset): Promise<Uint8Array> {
 }
 
 async function initModule(): Promise<AntsEmscriptenModule> {
+  let cache: Cache | undefined;
+  try {
+    if (typeof caches !== "undefined") {
+      cache = await caches.open(ANTS_WASM_CACHE_NAME);
+    }
+  } catch {
+    cache = undefined;
+  }
+
   const [moduleBytes, wasmBytes] = await Promise.all([
-    loadPinnedAsset(ANTS_WASM_ASSETS.module),
-    loadPinnedAsset(ANTS_WASM_ASSETS.wasm),
+    loadPinnedAsset(ANTS_WASM_ASSETS.module, cache),
+    loadPinnedAsset(ANTS_WASM_ASSETS.wasm, cache),
   ]);
+  if (cache) void pruneStaleCache(cache);
   const moduleCopy = new Uint8Array(moduleBytes.byteLength);
   moduleCopy.set(moduleBytes);
   const moduleUrl = URL.createObjectURL(new Blob([moduleCopy.buffer], { type: "text/javascript" }));
@@ -242,7 +263,11 @@ self.onmessage = async (event: MessageEvent<AntsWorkerRequest>) => {
   } catch (err) {
     const reply: AntsWorkerReply = {
       id: req.id,
-      error: err instanceof Error ? err.message : String(err),
+      error: err instanceof Error
+        ? err.message
+        : typeof err === "number"
+          ? `uncaught C++ exception (${err})`
+          : String(err),
       log: currentLog,
     };
     self.postMessage(reply);

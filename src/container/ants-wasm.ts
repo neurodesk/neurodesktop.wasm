@@ -285,15 +285,52 @@ async function fileKind(files: WorkspaceFiles, path: string): Promise<"file" | "
   }
 }
 
+const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
+
 class AntsWorker {
   private worker: Worker | undefined;
   private ids = 0;
+  private inFlight = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly idleTimeoutMs: number;
+
+  constructor(idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS) {
+    this.idleTimeoutMs = idleTimeoutMs;
+  }
 
   run(request: AntsApplyExecutionRequest, signal: AbortSignal): Promise<AntsWorkerReply> {
+    this.clearIdleTimer();
+    this.inFlight++;
     const next = this.queue.then(() => this.send(request, signal));
-    this.queue = next.catch(() => {});
-    return next;
+    const done = next.finally(() => {
+      this.inFlight--;
+      if (this.inFlight === 0 && this.worker) {
+        this.scheduleIdleTerminate();
+      }
+    });
+    this.queue = done.catch(() => {});
+    return done;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private scheduleIdleTerminate(): void {
+    this.clearIdleTimer();
+    if (this.idleTimeoutMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.inFlight === 0 && this.worker) {
+        this.worker.terminate();
+        this.worker = undefined;
+      }
+    }, this.idleTimeoutMs);
+    (this.idleTimer as { unref?: () => void }).unref?.();
   }
 
   private send(request: AntsApplyExecutionRequest, signal: AbortSignal): Promise<AntsWorkerReply> {
@@ -315,6 +352,7 @@ class AntsWorker {
     const id = ++this.ids;
     return new Promise((resolve, reject) => {
       const terminate = () => {
+        this.clearIdleTimer();
         worker.terminate();
         if (this.worker === worker) this.worker = undefined;
       };

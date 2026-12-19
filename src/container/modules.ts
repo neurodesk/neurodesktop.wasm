@@ -157,8 +157,8 @@ interface Loaded {
 
 interface Wrappers {
   commands: string[];
-  /** The WebAssembly build for this build's version, if there is one. */
-  wasm?: WasmTool;
+  /** WebAssembly builds for this build's version, if any. */
+  wasm?: { commands: string[]; packages: string[] };
 }
 
 /** What one `_module` call prints for the user and gives the shell to eval. */
@@ -372,7 +372,7 @@ export class ModuleSystem {
     if (runner === "wasm") {
       const fast = wrappers.wasm!.commands;
       reply.say(`Loaded ${moduleName} (wasm): ${fast.join(", ")} ${fast.length === 1 ? "runs" : "run"} as WebAssembly on this page `
-        + `(${wrappers.wasm!.package}), or in the container ${build.id} for what that build cannot do. `
+        + `(${wrappers.wasm!.packages.join(", ")}), or in the container ${build.id} for what that build cannot do. `
         + `NEURODESK_NO_WASM=1 uses the container.`);
     } else {
       const why = wrappers.wasm ? " (NEURODESK_NO_WASM=1, so not WebAssembly)" : "";
@@ -413,8 +413,11 @@ export class ModuleSystem {
       wrappers = (async () => {
         const [root, listed] = await Promise.all([this.runtime.prepare(build.id), this.runtime.commands(build.id)]);
         const commands = listed.filter((command) => !KEEP.test(command));
-        const wasm = this.wasm.find((tool) => tool.tool === build.tool && compareVersions(tool.version, build.version) === 0);
-        const fast = wasm ? wasm.commands.filter((command) => commands.includes(command)) : [];
+        const matchedWasm = this.wasm.filter((tool) => tool.tool === build.tool && compareVersions(tool.version, build.version) === 0);
+        const fast = [...new Set(matchedWasm.flatMap((tool) => tool.commands.filter((command) => commands.includes(command))))];
+        const fastPackages = [...new Set(matchedWasm
+          .filter((tool) => tool.commands.some((command) => commands.includes(command)))
+          .map((tool) => tool.package))];
         const result = await this.runtime.system(`
           dir=$1/$2 run=$3 wasm=$4; shift 4
           mkdir -p "$dir/bin" "$dir/wasm"
@@ -429,7 +432,7 @@ export class ModuleSystem {
         `, [MODULES, build.id, containerWrapper(build.id, root),
           wasmWrapper(build.id), ...commands, "--", ...fast]);
         if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build.id}`);
-        return { commands, wasm: fast.length ? wasm : undefined };
+        return { commands, wasm: fast.length ? { commands: fast, packages: fastPackages } : undefined };
       })();
       wrappers.catch(() => this.wrappers.delete(build.id));
       this.wrappers.set(build.id, wrappers);
@@ -498,13 +501,16 @@ export class ModuleSystem {
       if (version) {
         const { build, note } = resolveModule(name, tools);
         const commands = (await this.runtime.commands(build.id)).filter((command) => !KEEP.test(command));
-        const wasm = this.wasm.find((entry) => entry.tool === build.tool && compareVersions(entry.version, build.version) === 0);
+        const matchedWasm = this.wasm.filter((entry) => entry.tool === build.tool && compareVersions(entry.version, build.version) === 0);
         reply.say(`\n${rule}\n  ${build.tool}: ${build.tool}/${build.version}\n${rule}`);
         if (note) reply.say(`    ${note}`);
         const description = this.options.info?.(build.tool)?.description?.replace(/\s+/g, " ").trim();
         if (description) reply.say(`    Description:\n      ${wrap(description, 70).join("\n      ")}`);
         reply.say(`\n    Container: ${build.id} (built ${build.date})`);
-        if (wasm) reply.say(`    WebAssembly: ${wasm.commands.join(", ")} from ${wasm.package}`);
+        if (matchedWasm.length) {
+          const summary = matchedWasm.map((entry) => `${entry.commands.join(", ")} from ${entry.package}`).join("; ");
+          reply.say(`    WebAssembly: ${summary}`);
+        }
         reply.say(`    Commands (${commands.length}):\n      ${wrap(commands.join(" "), 70).join("\n      ")}`);
         reply.say("\n    This module can be loaded directly: module load " + `${build.tool}/${build.version}\n`);
         continue;
@@ -531,7 +537,7 @@ export class ModuleSystem {
     reply.say(`              chroot /run/containers/${build.id}/root /.singularity.d/actions/exec <command> "$@"`);
     reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/bin")   ${wrappers.commands.length} commands`);
     if (wrappers.wasm) {
-      reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/wasm")  ${wrappers.wasm.commands.join(", ")} as WebAssembly (${wrappers.wasm.package})`);
+      reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/wasm")  ${wrappers.wasm.commands.join(", ")} as WebAssembly (${wrappers.wasm.packages.join(", ")})`);
     }
   }
 }
