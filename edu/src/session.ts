@@ -21,8 +21,8 @@ export const workspace = new MemoryFs();
 let config: { route: string; page: PageConfig } | undefined;
 let runtime: Promise<ContainerRuntime> | undefined;
 let kernel: Promise<PythonKernel> | undefined;
-let modules: Modules | undefined;
-let hostBuild: Promise<string> | undefined;
+let modules: { build: string; instance: Modules } | undefined;
+let hostBuild: { host: string; promise: Promise<string> } | undefined;
 /** The page whose settings the running kernel was started with. */
 let kernelRoute = "";
 
@@ -142,15 +142,21 @@ export function getRuntime(): Promise<ContainerRuntime> {
 
 async function moduleSystem(): Promise<Modules> {
   const run = await getRuntime();
-  modules ??= new Modules(run, await getHostBuild());
-  return modules;
+  const build = await getHostBuild();
+  if (modules?.build !== build) modules = { build, instance: new Modules(run, build) };
+  return modules.instance;
 }
 
-export function getHostBuild(): Promise<string> {
-  if (kernelRoute !== route()) hostBuild = undefined;
-  hostBuild ??= (async () => resolveHost(await getRuntime(), (await settings()).host))();
-  hostBuild.catch(() => { hostBuild = undefined; });
-  return hostBuild;
+export async function getHostBuild(): Promise<string> {
+  const host = (await settings()).host;
+  if (hostBuild?.host !== host) {
+    const promise = (async () => resolveHost(await getRuntime(), host))();
+    hostBuild = { host, promise };
+    promise.catch(() => {
+      if (hostBuild?.promise === promise) hostBuild = undefined;
+    });
+  }
+  return hostBuild.promise;
 }
 
 /** The notebook kernel, started on first use in the page's host container. */
@@ -171,18 +177,21 @@ export function getKernel(): Promise<PythonKernel> {
     status.show(`Ready: Python ${python.python} in ${build.split("_")[0]} (${((performance.now() - started) / 1000).toFixed(0)} s)`, "ready");
     return python;
   })();
-  kernel.catch((error) => {
+  const pending = kernel;
+  pending.catch((error) => {
     status.show(`Could not start Python: ${errorText(error)}`, "error");
-    kernel = undefined;
+    if (kernel === pending) kernel = undefined;
   });
-  return kernel;
+  return pending;
 }
 
 /** Stops the notebook kernel; the next cell starts a fresh one in the same workspace. */
 export function restartKernel(): void {
   const current = kernel;
   kernel = undefined;
-  void modules?.purge().catch(() => {});
+  hostBuild = undefined;
+  const activeModules = modules?.instance;
   modules = undefined;
+  void activeModules?.purge().catch(() => {});
   void current?.then((python) => python.shutdown(), () => {});
 }

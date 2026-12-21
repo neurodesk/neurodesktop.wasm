@@ -42,6 +42,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             jupyter/package-lock.json
+            edu/package-lock.json
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -51,10 +52,13 @@ jobs:
         run: |
           npm ci
           npm --prefix jupyter ci
+          npm --prefix edu ci
           pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Typecheck, unit tests, and E2E shard partition check
         run: |
           npm --prefix jupyter run check
+          npm --prefix edu run build
+          npm --prefix edu test
           npm run check
           node scripts/sync-webapps-catalog.mjs --check
           npm run smoke:memory-fs

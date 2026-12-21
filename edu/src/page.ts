@@ -63,7 +63,7 @@ function workspaceButton(): void {
     padding:.4rem .8rem;border:1px solid var(--myst-color-border,#d1d5db);border-radius:999px;background:var(--myst-color-bg,#fff);
     color:var(--myst-color-text,#111827);box-shadow:0 2px 8px rgb(0 0 0 / .12);font:inherit;font-size:.85rem;cursor:pointer}
     .nd-workspace-button:hover{border-color:var(--myst-color-link,#2563eb)}
-    body.nd-dock-open .nd-workspace-button{display:none}`;
+    .nd-workspace-button[hidden],body.nd-dock-open .nd-workspace-button{display:none}`;
   button.addEventListener("click", () => {
     button.disabled = true;
     import(/* @vite-ignore */ entry.href)
@@ -84,7 +84,7 @@ function workspaceButton(): void {
 function afterHydration(then: () => void): void {
   const started = Date.now();
   const timer = setInterval(() => {
-    const header = document.querySelector(".myst-fm-block-header, .myst-jp-nb-toolbar-power-btn");
+    const header = document.querySelector(".myst-fm-block-header, .myst-jp-nb-toolbar-power-btn, article, main");
     if ((header && Object.keys(header).some((key) => key.startsWith("__react"))) || Date.now() - started > 15_000) {
       clearInterval(timer);
       then();

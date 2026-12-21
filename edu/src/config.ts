@@ -1,3 +1,10 @@
+/** One static cell entry: sha256 of the trimmed source, why, and its saved outputs. */
+export interface StaticCell {
+  sha256: string;
+  reason: string;
+  outputs?: SavedOutput[];
+}
+
 /** What the site's build (build_book.py) says about one interactive page. */
 export interface PageConfig {
   /** The container whose Python runs the cells, as a tool name (newest arm64 build) or a build id. */
@@ -6,7 +13,9 @@ export interface PageConfig {
   python?: string;
   data?: DataManifest;
   /** Cells that do not run here: sha256 of the trimmed source, why, and their saved outputs. */
-  static?: { sha256: string; reason: string; outputs?: SavedOutput[] }[];
+  static?: StaticCell[];
+  /** Relative path under _static/neurodesk/ to a per-page JSON file containing StaticCell[]. */
+  staticFile?: string;
 }
 
 /** A notebook output as nbformat stores it. */
@@ -45,22 +54,54 @@ const bundle = new URL(/* @vite-ignore */ import.meta.url.replace(/(\/_static\/n
 export const siteBase = new URL("../../", bundle);
 
 let site: Promise<SiteConfig> | undefined;
+const staticCache = new Map<string, Promise<StaticCell[]>>();
 
 /** The route of the current page, such as "examples/workflows/pybids/". */
 export function route(): string {
-  let path = decodeURI(location.pathname);
+  let path: string;
+  try {
+    path = decodeURI(location.pathname);
+  } catch {
+    path = location.pathname;
+  }
   const base = decodeURI(siteBase.pathname);
   if (path.startsWith(base)) path = path.slice(base.length);
   path = path.replace(/^\/+/, "").replace(/index\.html$/, "");
   return path && !path.endsWith("/") ? `${path}/` : path;
 }
 
+function loadStaticCells(file: string): Promise<StaticCell[]> {
+  let pending = staticCache.get(file);
+  if (!pending) {
+    pending = fetch(new URL(file, bundle)).then((response) => {
+      if (!response.ok) throw new Error(`Could not load static outputs ${file} (${response.status})`);
+      return response.json() as Promise<StaticCell[]>;
+    });
+    staticCache.set(file, pending);
+    pending.catch(() => {
+      if (staticCache.get(file) === pending) staticCache.delete(file);
+    });
+  }
+  return pending;
+}
+
 export async function pageConfig(): Promise<PageConfig | undefined> {
-  site ??= fetch(new URL("pages.json", bundle)).then((response) => {
-    if (!response.ok) throw new Error(`Could not load the interactive page list (${response.status})`);
-    return response.json() as Promise<SiteConfig>;
-  });
-  return (await site).pages[route()];
+  if (!site) {
+    const pending = fetch(new URL("pages.json", bundle)).then((response) => {
+      if (!response.ok) throw new Error(`Could not load the interactive page list (${response.status})`);
+      return response.json() as Promise<SiteConfig>;
+    });
+    site = pending;
+    pending.catch(() => {
+      if (site === pending) site = undefined;
+    });
+  }
+  const page = (await site).pages[route()];
+  if (!page) return undefined;
+  if (!page.static && page.staticFile) {
+    return { ...page, static: await loadStaticCells(page.staticFile) };
+  }
+  return page;
 }
 
 /** Resolves a manifest URL: absolute ones as they are, others against the site root. */

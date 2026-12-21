@@ -109,12 +109,21 @@ export class PythonKernel {
     if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\0"))) {
       throw new Error(`Invalid working directory: ${options.cwd}`);
     }
+    const preferredPython = options.python ?? "";
+    if (preferredPython.includes("*") && !/^[A-Za-z0-9._/*-]+$/.test(preferredPython)) {
+      throw new Error(`Invalid python glob pattern: ${preferredPython}`);
+    }
     const targetDir = parts.length ? `/data/${parts.join("/")}` : "/data";
     const kernel = new PythonKernel(build);
     const process = await runtime.process(build, ["/bin/sh", "-c",
       'cd "$4" || { echo "Working directory not accessible: $4" >&2; exit 1; }; ' +
-      'for p in "$2" python3 python; do if [ -n "$p" ] && command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
-      'echo "This container has no Python." >&2; exit 127', "sh", script, options.python ?? "", options.prelude ?? "", targetDir]);
+      'if [ -n "$2" ]; then ' +
+      'case "$2" in ' +
+      '*"*"*) for p in $2; do if [ -x "$p" ] && [ ! -d "$p" ]; then exec "$p" -u -c "$1" "$3"; fi; done ;; ' +
+      '*) if command -v "$2" >/dev/null; then exec "$2" -u -c "$1" "$3"; fi ;; ' +
+      'esac; fi; ' +
+      'for p in python3 python; do if command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
+      'echo "This container has no Python." >&2; exit 127', "sh", script, preferredPython, options.prelude ?? "", targetDir]);
     kernel.process = process;
     let stderr = "";
     void process.stderr.pipeThrough(textStream()).pipeTo(new WritableStream({

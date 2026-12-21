@@ -1,21 +1,6 @@
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
-
-// The SDK includes a Neurodesk kernel. Vite copies its kernel and renderers
-// alongside the bundle. sql.js is published on npm and can use jsDelivr.
-const sqlVersion = JSON.parse(readFileSync(new URL("../node_modules/sql.js/package.json", import.meta.url), "utf8")).version;
-function sqlWasmFromCdn(): Plugin {
-  const source = "sql.js/dist/sql-wasm.wasm?url";
-  const id = "\0cdn:sql-wasm";
-  return {
-    name: "neurodesk-sql-wasm-from-cdn",
-    enforce: "pre",
-    resolveId(request) { if (request === source) return id; },
-    load(request) {
-      if (request === id) return `export default ${JSON.stringify("https://cdn.jsdelivr.net/npm/sql.js@" + sqlVersion + "/dist/sql-wasm.wasm")};`;
-    },
-  };
-}
 
 // JupyterLite imports its service worker source with webpack's `?text`; the bundle does not use it.
 function textImports(): Plugin {
@@ -33,10 +18,32 @@ function textImports(): Plugin {
   };
 }
 
+// Ship project & Unkernel GPL-2.0 / MIT license notices alongside bundled WASM assets.
+function bundleThirdPartyLicenses(): Plugin {
+  return {
+    name: "neurodesk-edu-third-party-licenses",
+    apply: "build",
+    closeBundle() {
+      const repoRoot = resolve(process.cwd(), "..");
+      const out = join(process.cwd(), "dist", "licenses");
+      mkdirSync(join(out, "unkernel"), { recursive: true });
+      for (const [src, dest] of [
+        ["LICENSE", "LICENSE"],
+        ["THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"],
+        ["node_modules/unkernel/LICENSE", "unkernel/LICENSE"],
+        ["node_modules/unkernel/LICENSE-MIT", "unkernel/LICENSE-MIT"],
+        ["node_modules/unkernel/THIRD-PARTY.md", "unkernel/THIRD-PARTY.md"],
+      ]) {
+        copyFileSync(join(repoRoot, src), join(out, dest));
+      }
+    },
+  };
+}
+
 export default defineConfig({
   base: "./",
   publicDir: false,
-  plugins: [sqlWasmFromCdn(), textImports()],
+  plugins: [textImports(), bundleThirdPartyLicenses()],
   build: {
     target: "esnext",
     outDir: "dist",
