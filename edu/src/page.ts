@@ -72,7 +72,26 @@ function workspaceButton(): void {
       .finally(() => { button.disabled = false; });
   });
   // MyST changes pages without reloading: show the button only on interactive ones.
-  const sync = () => { button.hidden = !document.querySelector(".nd-interactive"); };
+  // When navigating back from a cross-origin isolated interactive page to a page with
+  // cross-origin embeds (such as YouTube), mark those iframes credentialless so COEP
+  // does not block them.
+  const sync = () => {
+    const interactive = Boolean(document.querySelector(".nd-interactive"));
+    button.hidden = !interactive;
+    if (crossOriginIsolated && !interactive) {
+      for (const frame of document.querySelectorAll<HTMLIFrameElement>("iframe[src]")) {
+        try {
+          const url = new URL(frame.src, location.href);
+          if (url.origin !== location.origin && !frame.hasAttribute("credentialless")) {
+            frame.setAttribute("credentialless", "");
+            frame.src = frame.src;
+          }
+        } catch {
+          // Ignore malformed iframe URLs.
+        }
+      }
+    }
+  };
   sync();
   new MutationObserver(sync).observe(document.body, { childList: true, subtree: true });
   document.head.append(style);
