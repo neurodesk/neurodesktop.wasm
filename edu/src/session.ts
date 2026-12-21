@@ -21,8 +21,8 @@ export const workspace = new MemoryFs();
 let config: { route: string; page: PageConfig } | undefined;
 let runtime: Promise<ContainerRuntime> | undefined;
 let kernel: Promise<PythonKernel> | undefined;
-let modules: Modules | undefined;
-let hostBuild: Promise<string> | undefined;
+let modules: { build: string; instance: Modules } | undefined;
+let hostBuild: { host: string; promise: Promise<string> } | undefined;
 /** The page whose settings the running kernel was started with. */
 let kernelRoute = "";
 
@@ -31,10 +31,10 @@ function errorText(error: unknown): string {
 }
 
 /** The page's settings, or the defaults for a page without any. */
-export async function settings(): Promise<PageConfig> {
-  // MyST navigates between pages without reloading, so look the page up each time.
-  const here = route();
-  if (config?.route !== here) config = { route: here, page: (await pageConfig()) ?? { host: "neurodesktop-lite" } };
+export async function settings(targetRoute?: string): Promise<PageConfig> {
+  // MyST navigates between pages without reloading, so look the page up for the requested route.
+  const here = targetRoute ?? route();
+  if (config?.route !== here) config = { route: here, page: (await pageConfig(here)) ?? { host: "neurodesktop-lite" } };
   return config.page;
 }
 
@@ -142,39 +142,53 @@ export function getRuntime(): Promise<ContainerRuntime> {
 
 async function moduleSystem(): Promise<Modules> {
   const run = await getRuntime();
-  modules ??= new Modules(run, await getHostBuild());
-  return modules;
+  const build = await getHostBuild(kernelRoute || undefined);
+  if (modules?.build !== build) {
+    const previous = modules?.instance;
+    modules = { build, instance: new Modules(run, build) };
+    void previous?.purge().catch(() => {});
+  }
+  return modules.instance;
 }
 
-export function getHostBuild(): Promise<string> {
-  if (kernelRoute !== route()) hostBuild = undefined;
-  hostBuild ??= (async () => resolveHost(await getRuntime(), (await settings()).host))();
-  hostBuild.catch(() => { hostBuild = undefined; });
-  return hostBuild;
+export async function getHostBuild(targetRoute?: string): Promise<string> {
+  const host = (await settings(targetRoute)).host;
+  if (hostBuild?.host !== host) {
+    const promise = (async () => resolveHost(await getRuntime(), host))();
+    hostBuild = { host, promise };
+    promise.catch(() => {
+      if (hostBuild?.promise === promise) hostBuild = undefined;
+    });
+  }
+  return hostBuild.promise;
 }
 
 /** The notebook kernel, started on first use in the page's host container. */
 export function getKernel(): Promise<PythonKernel> {
   // Another interactive page may need another container: start its own kernel.
-  if (kernel && kernelRoute !== route()) restartKernel();
-  kernel ??= (async () => {
-    kernelRoute = route();
-    const run = await getRuntime();
-    const page = await settings();
-    const build = await getHostBuild();
-    status.show(`Starting Python in ${build.split("_")[0]}. The first start downloads its files from CVMFS…`);
-    const started = performance.now();
-    const python = await PythonKernel.start(run, build, { python: page.python, prelude });
-    python.onState((state) => {
-      if (state === "dead") kernel = undefined;
+  const startRoute = route();
+  if (kernel && kernelRoute !== startRoute) restartKernel();
+  if (!kernel) {
+    kernelRoute = startRoute;
+    const pending: Promise<PythonKernel> = (async () => {
+      const run = await getRuntime();
+      const page = await settings(startRoute);
+      const build = await getHostBuild(startRoute);
+      status.show(`Starting Python in ${build.split("_")[0]}. The first start downloads its files from CVMFS…`);
+      const started = performance.now();
+      const python = await PythonKernel.start(run, build, { python: page.python, prelude });
+      python.onState((state) => {
+        if (state === "dead" && kernel === pending) kernel = undefined;
+      });
+      status.show(`Ready: Python ${python.python} in ${build.split("_")[0]} (${((performance.now() - started) / 1000).toFixed(0)} s)`, "ready");
+      return python;
+    })();
+    kernel = pending;
+    pending.catch((error) => {
+      status.show(`Could not start Python: ${errorText(error)}`, "error");
+      if (kernel === pending) kernel = undefined;
     });
-    status.show(`Ready: Python ${python.python} in ${build.split("_")[0]} (${((performance.now() - started) / 1000).toFixed(0)} s)`, "ready");
-    return python;
-  })();
-  kernel.catch((error) => {
-    status.show(`Could not start Python: ${errorText(error)}`, "error");
-    kernel = undefined;
-  });
+  }
   return kernel;
 }
 
@@ -182,7 +196,9 @@ export function getKernel(): Promise<PythonKernel> {
 export function restartKernel(): void {
   const current = kernel;
   kernel = undefined;
-  void modules?.purge().catch(() => {});
+  hostBuild = undefined;
+  const activeModules = modules?.instance;
   modules = undefined;
+  void activeModules?.purge().catch(() => {});
   void current?.then((python) => python.shutdown(), () => {});
 }
