@@ -57,11 +57,12 @@ function hasPrefix(url, prefix) {
   return path.startsWith(prefix);
 }
 
-function isolated(response) {
+function isolated(response, corp) {
   if (response.type === "opaqueredirect" || response.status === 0) return response;
   const headers = new Headers(response.headers);
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+  if (corp) headers.set("Cross-Origin-Resource-Policy", corp);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -104,7 +105,7 @@ self.addEventListener("fetch", (event) => {
   } else if (embedded) {
     event.respondWith(
       Promise.all([shouldIsolateEmbedded(event, url), fetch(request)]).then(([isolate, response]) =>
-        isolate ? isolated(response) : response
+        isolate ? isolated(response, hasPrefix(url, widgetsPrefix) ? "cross-origin" : "same-origin") : response
       )
     );
   }

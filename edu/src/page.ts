@@ -72,16 +72,19 @@ function workspaceButton(): void {
       .finally(() => { button.disabled = false; });
   });
   // MyST changes pages without reloading: show the button only on interactive ones.
-  // Whenever the document is cross-origin isolated, mark cross-origin embeds (such as
-  // YouTube on the homepage) credentialless so COEP does not block them.
+  // Whenever the document is cross-origin isolated, mark cross-origin and sandboxed
+  // iframes (such as YouTube on the homepage or opaque sandbox="allow-scripts" widgets,
+  // which service workers cannot intercept) credentialless so COEP does not block them.
   const sync = () => {
     const interactive = Boolean(document.querySelector(".nd-interactive"));
     button.hidden = !interactive;
     if (crossOriginIsolated) {
       for (const frame of document.querySelectorAll<HTMLIFrameElement>("iframe[src]")) {
+        if (frame.hasAttribute("credentialless")) continue;
         try {
           const url = new URL(frame.src, location.href);
-          if (url.origin !== location.origin && !frame.hasAttribute("credentialless")) {
+          const needsCredentialless = url.origin !== location.origin || frame.hasAttribute("sandbox") || frame.hasAttribute("data-nd-widget");
+          if (needsCredentialless) {
             frame.setAttribute("credentialless", "");
             frame.src = frame.src;
           }
