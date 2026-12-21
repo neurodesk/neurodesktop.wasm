@@ -2,13 +2,16 @@
 //
 // The browser Linux kernel shares WebAssembly memory between its CPU
 // workers, which needs a cross-origin isolated page. GitHub Pages cannot
-// send the headers, so this worker adds them to the interactive pages (and
-// only the frames and workers they open). COEP "credentialless" keeps
-// cross-origin images, fonts and scripts working without CORP headers.
+// send the headers, so this worker adds them to the interactive pages,
+// runtime assets/workers, and sandboxed widget iframes (_static/widgets/)
+// so saved widgets keep rendering after cross-origin isolation is active.
+// COEP "credentialless" keeps cross-origin images, fonts and scripts
+// working without CORP headers.
 // The runtime registers it only when a reader starts a kernel.
 
 const scope = new URL(self.registration.scope);
 const runtimePrefix = new URL("_static/neurodesk/", scope).pathname;
+const widgetsPrefix = new URL("_static/widgets/", scope).pathname;
 // Replaced at build time by build_book.py with a JSON array of interactive routes.
 const INLINED_ROUTES = /*__NEURODESK_ROUTES__*/ null;
 let interactive;
@@ -44,14 +47,14 @@ function route(url) {
   return path && !path.endsWith("/") ? `${path}/` : path;
 }
 
-function isRuntimeAsset(url) {
+function hasPrefix(url, prefix) {
   let path;
   try {
     path = decodeURI(url.pathname);
   } catch {
     return false;
   }
-  return path.startsWith(runtimePrefix);
+  return path.startsWith(prefix);
 }
 
 function isolated(response) {
@@ -63,21 +66,23 @@ function isolated(response) {
 }
 
 async function shouldIsolateEmbedded(event, url) {
-  if (isRuntimeAsset(url)) return true;
+  // Always isolate Neurodesk runtime assets/workers and saved widget iframes:
+  // browsers send an empty clientId for iframe navigations, and widget iframes
+  // must carry COEP credentialless when embedded in an isolated page (harmless otherwise).
+  if (hasPrefix(url, runtimePrefix) || hasPrefix(url, widgetsPrefix)) return true;
   if (!event.clientId) return false;
-  const client = await self.clients.get(event.clientId);
-  if (!client) return false;
-  let clientUrl;
   try {
-    clientUrl = new URL(client.url);
+    const client = await self.clients.get(event.clientId);
+    if (!client) return false;
+    const clientUrl = new URL(client.url);
+    if (clientUrl.origin !== scope.origin) return false;
+    if (hasPrefix(clientUrl, runtimePrefix)) return true;
+    const pages = await routes();
+    const clientRoute = route(clientUrl);
+    return clientRoute !== undefined && pages.has(clientRoute);
   } catch {
     return false;
   }
-  if (clientUrl.origin !== scope.origin) return false;
-  if (isRuntimeAsset(clientUrl)) return true;
-  const pages = await routes();
-  const clientRoute = route(clientUrl);
-  return clientRoute !== undefined && pages.has(clientRoute);
 }
 
 self.addEventListener("install", () => self.skipWaiting());

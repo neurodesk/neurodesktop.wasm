@@ -119,7 +119,8 @@ export class PythonKernel {
       'cd "$4" || { echo "Working directory not accessible: $4" >&2; exit 1; }; ' +
       'if [ -n "$2" ]; then ' +
       'case "$2" in ' +
-      '*"*"*) for p in $2; do if [ -x "$p" ] && [ ! -d "$p" ]; then exec "$p" -u -c "$1" "$3"; fi; done ;; ' +
+      '*"*"*) for p in $2; do if [ -x "$p" ] && [ ! -d "$p" ]; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
+      'echo "No Python interpreter matched: $2" >&2; exit 127 ;; ' +
       '*) if command -v "$2" >/dev/null; then exec "$2" -u -c "$1" "$3"; fi ;; ' +
       'esac; fi; ' +
       'for p in python3 python; do if command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +

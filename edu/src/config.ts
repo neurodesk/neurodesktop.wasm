@@ -85,7 +85,7 @@ function loadStaticCells(file: string): Promise<StaticCell[]> {
   return pending;
 }
 
-export async function pageConfig(): Promise<PageConfig | undefined> {
+export async function pageConfig(targetRoute?: string): Promise<PageConfig | undefined> {
   if (!site) {
     const pending = fetch(new URL("pages.json", bundle)).then((response) => {
       if (!response.ok) throw new Error(`Could not load the interactive page list (${response.status})`);
@@ -96,7 +96,7 @@ export async function pageConfig(): Promise<PageConfig | undefined> {
       if (site === pending) site = undefined;
     });
   }
-  const page = (await site).pages[route()];
+  const page = (await site).pages[targetRoute ?? route()];
   if (!page) return undefined;
   if (!page.static && page.staticFile) {
     return { ...page, static: await loadStaticCells(page.staticFile) };

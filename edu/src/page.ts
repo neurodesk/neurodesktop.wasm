@@ -72,13 +72,12 @@ function workspaceButton(): void {
       .finally(() => { button.disabled = false; });
   });
   // MyST changes pages without reloading: show the button only on interactive ones.
-  // When navigating back from a cross-origin isolated interactive page to a page with
-  // cross-origin embeds (such as YouTube), mark those iframes credentialless so COEP
-  // does not block them.
+  // Whenever the document is cross-origin isolated, mark cross-origin embeds (such as
+  // YouTube on the homepage) credentialless so COEP does not block them.
   const sync = () => {
     const interactive = Boolean(document.querySelector(".nd-interactive"));
     button.hidden = !interactive;
-    if (crossOriginIsolated && !interactive) {
+    if (crossOriginIsolated) {
       for (const frame of document.querySelectorAll<HTMLIFrameElement>("iframe[src]")) {
         try {
           const url = new URL(frame.src, location.href);
