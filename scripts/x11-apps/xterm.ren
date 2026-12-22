@@ -1,0 +1,1001 @@
+# Minimal xterm-256color / VT100-VT500 Terminal Emulator State Machine (`ros/term`).
+#
+# Supports:
+#   - Streaming UTF-8 decoder (ASCII + box-drawing + Unicode)
+#   - Full CSI cursor control (CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/VPA/SCP/RCP)
+#   - Erase & edit ops (ED/EL/ECH/IL/DL/ICH/DCH/SU/SD) & scroll margins (DECSTBM `CSI top;bot r`)
+#   - SGR attributes: bold, dim, italic, underline, reverse, hidden, strikethrough,
+#     16-color Renvo dark palette, 256-color xterm palette (`38;5;N`/`48;5;N`),
+#     and 24-bit Truecolor RGB (`38;2;R;G;B`/`48;2;R;G;B`)!
+#   - DEC private modes: DECCKM (`?1`), DECAWM (`?7`), cursor visibility (`?25`),
+#     Alternate Screen Buffer (`?1049`/`?47`/`?1047`), bracketed paste (`?2004`)
+#   - OSC window title (`OSC 0;title` / `OSC 2;title`), DECSC/DECRC (`ESC 7`/`8`),
+#     DSR cursor position reports (`CSI 6 n` -> `ESC [ row ; col R`), DA1 (`CSI c`)
+#   - Per-row dirty flags + 256-line primary scrollback ring for fast incremental redraw!
+
+from @std/buf import ByteBuf
+from @std/bytes import alloc_bytes
+from @std/str import clone as str_clone, concat as str_concat, int_to_str, to_bytes
+
+# Cell attribute bitflags (stored in cell + 12)
+const ATTR_BOLD = 1
+const ATTR_DIM = 2
+const ATTR_ITALIC = 4
+const ATTR_UNDERLINE = 8
+const ATTR_REVERSE = 16
+const ATTR_HIDDEN = 32
+const ATTR_STRIKE = 64
+
+# Neurodesktop Ghostty-inspired dark charcoal palette defaults (0x00RRGGBB)
+const TERM_DEFAULT_FG = 0x00e3e4e7
+const TERM_DEFAULT_BG = 0x00101113
+const TERM_CURSOR_RGB = 0x00b6da88
+
+# Parser states
+const _ST_GROUND = 0
+const _ST_ESC = 1
+const _ST_CSI = 2
+const _ST_OSC = 3
+const _ST_OSC_ESC = 4
+
+const _MAX_CSI_PARAMS = 16
+const _SCROLLBACK_MAX = 1024
+const _TITLE_MAX = 256
+const _REPLY_MAX = 256
+
+# Each terminal cell is 16 bytes in a flat row-major grid:
+#   +0:  u32 codepoint
+#   +4:  u32 fg_rgb (0x00RRGGBB)
+#   +8:  u32 bg_rgb (0x00RRGGBB)
+#   +12: u32 attrs  (ATTR_*)
+
+struct XtermState:
+    cols: word
+    rows: word
+    cells: word             # primary grid: rows * cols * 16 bytes
+    alt_cells: word         # alternate screen grid: rows * cols * 16 bytes
+    dirty_rows: word        # rows bytes (1 = dirty, 0 = clean)
+    in_alt_screen: bool
+
+    # Cursor & margins
+    cur_col: word
+    cur_row: word
+    pending_wrap: bool
+    scroll_top: word        # inclusive 0-based
+    scroll_bot: word        # inclusive 0-based
+
+    # Current SGR pen state
+    fg_rgb: word
+    bg_rgb: word
+    attrs: word
+
+    # Saved cursor (DECSC / DECRC + alt-screen save)
+    saved_col: word
+    saved_row: word
+    saved_fg: word
+    saved_bg: word
+    saved_attrs: word
+    main_saved_col: word
+    main_saved_row: word
+
+    # Modes
+    cursor_visible: bool
+    auto_wrap: bool
+    app_cursor_keys: bool   # DECCKM (?1)
+    bracketed_paste: bool   # ?2004
+
+    # Scrollback ring buffer (primary screen lines pushed off top)
+    sb_buf: word            # _SCROLLBACK_MAX * cols * 16 bytes
+    sb_head: word           # next write line index
+    sb_count: word          # number of stored lines (0.._SCROLLBACK_MAX)
+
+    # Parser state
+    pstate: word
+    csi_priv: word          # '?' (63) or '>' (62) or 0
+    csi_params: word        # _MAX_CSI_PARAMS * 8 bytes
+    csi_nparams: word
+    csi_cur_val: word
+    csi_has_digit: bool
+
+    # UTF-8 decoder state
+    utf8_cp: word
+    utf8_rem: word
+
+    # OSC title buffer
+    title_buf: word
+    title_len: word
+    osc_param: word
+    osc_in_text: bool
+
+    # Pending device reply bytes (e.g. DSR `ESC[row;colR`, DA1)
+    reply_buf: word
+    reply_len: word
+
+    # Polish state: DECSCUSR cursor shape (0/1/2 block, 3/4 underline, 5/6 bar),
+    # BEL counter, cumulative scrollback pushes, OSC title change sequence, CSI intermediate byte
+    cursor_shape: word
+    bell_count: word
+    sb_pushed: word
+    title_seq: word
+    csi_inter: word
+
+# ── Palette Mapping (16 ANSI + 216 RGB Cube + 24 Grayscale) ──────────
+
+@noalloc
+def xterm_color_256(idx: word) -> word:
+    i = idx & 255
+    # Standard 16 ANSI colors tuned to Neurodesktop dark charcoal palette
+    if i == 0:
+        return 0x00242529   # Black
+    if i == 1:
+        return 0x00e77f7a   # Red
+    if i == 2:
+        return 0x00a2c77c   # Green
+    if i == 3:
+        return 0x00dabb7c   # Yellow
+    if i == 4:
+        return 0x0080aeef   # Blue
+    if i == 5:
+        return 0x00bb9be8   # Magenta
+    if i == 6:
+        return 0x0078c5c1   # Cyan
+    if i == 7:
+        return 0x00d0d2d6   # White
+    if i == 8:
+        return 0x0092959b   # Bright Black
+    if i == 9:
+        return 0x00ff9b94   # Bright Red
+    if i == 10:
+        return 0x00bde39a   # Bright Green
+    if i == 11:
+        return 0x00f1d398   # Bright Yellow
+    if i == 12:
+        return 0x00a4c8ff   # Bright Blue
+    if i == 13:
+        return 0x00d5b4fa   # Bright Magenta
+    if i == 14:
+        return 0x009fdfdb   # Bright Cyan
+    if i == 15:
+        return 0x00f5f6f7   # Bright White
+    if i < 232:
+        c = i - 16
+        r_i = c // 36
+        rem = c - r_i * 36
+        g_i = rem // 6
+        b_i = rem - g_i * 6
+        rv = 0 if r_i == 0 else (55 + r_i * 40)
+        gv = 0 if g_i == 0 else (55 + g_i * 40)
+        bv = 0 if b_i == 0 else (55 + b_i * 40)
+        return (rv << 16) | (gv << 8) | bv
+    gray = 8 + (i - 232) * 10
+    return (gray << 16) | (gray << 8) | gray
+
+# ── Grid & Cell Helpers ──────────────────────────────────────────────
+
+@noalloc
+def _active_grid(t: XtermState) -> word:
+    return t.alt_cells if t.in_alt_screen else t.cells
+
+@noalloc
+def _mark_row_dirty(t: XtermState, r: word):
+    if r >= 0 and r < t.rows:
+        @store8(t.dirty_rows + r, 1)
+
+@noalloc
+def xterm_mark_all_dirty(t: XtermState):
+    r = 0
+    while r < t.rows:
+        @store8(t.dirty_rows + r, 1)
+        r += 1
+
+@noalloc
+def _clear_cell(ptr: word, fg: word, bg: word):
+    @store32(ptr + 0, 32)
+    @store32(ptr + 4, fg)
+    @store32(ptr + 8, bg)
+    @store32(ptr + 12, 0)
+
+@noalloc
+def _clear_row_range(t: XtermState, row: word, c0: word, c1: word):
+    if row < 0 or row >= t.rows:
+        return
+    lo = c0 if c0 >= 0 else 0
+    hi = c1 if c1 <= t.cols else t.cols
+    base = _active_grid(t) + row * t.cols * 16
+    c = lo
+    while c < hi:
+        _clear_cell(base + c * 16, t.fg_rgb, t.bg_rgb)
+        c += 1
+    _mark_row_dirty(t, row)
+
+@noalloc
+def _clear_grid(grid: word, rows: word, cols: word, fg: word, bg: word):
+    total = rows * cols
+    i = 0
+    while i < total:
+        _clear_cell(grid + i * 16, fg, bg)
+        i += 1
+
+def xterm_new(cols: word, rows: word) -> XtermState:
+    c = cols if cols >= 2 else 80
+    r = rows if rows >= 2 else 24
+    grid_bytes = r * c * 16
+    cells = @alloc(grid_bytes)
+    alt = @alloc(grid_bytes)
+    dirty = @alloc(r)
+    sb = @alloc(_SCROLLBACK_MAX * c * 16)
+    _clear_grid(cells, r, c, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+    _clear_grid(alt, r, c, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+    i = 0
+    while i < r:
+        @store8(dirty + i, 1)
+        i += 1
+    return XtermState(
+        c, r, cells, alt, dirty, False,
+        0, 0, False, 0, r - 1,
+        TERM_DEFAULT_FG, TERM_DEFAULT_BG, 0,
+        0, 0, TERM_DEFAULT_FG, TERM_DEFAULT_BG, 0, 0, 0,
+        True, True, False, False,
+        sb, 0, 0,
+        _ST_GROUND, 0, @alloc(_MAX_CSI_PARAMS * 8), 0, 0, False,
+        0, 0,
+        @alloc(_TITLE_MAX), 0, 0, False,
+        @alloc(_REPLY_MAX), 0,
+        0, 0, 0, 0, 0
+    )
+
+# Negative logical rows address primary-screen scrollback, with -1
+# immediately preceding the top line. Returned storage is borrowed.
+@noalloc
+def xterm_view_row(t: XtermState, logical: word) -> word:
+    if logical >= t.rows or logical < -t.sb_count:
+        return 0
+    if logical >= 0:
+        return _active_grid(t) + logical * t.cols * 16
+    if t.in_alt_screen:
+        return 0
+    slot = t.sb_head + logical
+    if slot < 0:
+        slot += _SCROLLBACK_MAX
+    return t.sb_buf + slot * t.cols * 16
+
+def _bound(i: word, size: word) -> word:
+    if i < 0:
+        return 0
+    return i if i < size else size - 1
+
+# CSS layout owns the bounds. Preserve parser, attributes, scrollback
+# and alternate grid when a document is resized, including partial CSI.
+def xterm_resize(t: XtermState, cols: word, rows: word):
+    if cols < 2 or rows < 2 or (cols == t.cols and rows == t.rows):
+        return
+    cells = @alloc(cols * rows * 16)
+    alt = @alloc(cols * rows * 16)
+    sb = @alloc(cols * _SCROLLBACK_MAX * 16)
+    _clear_grid(cells, rows, cols, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+    _clear_grid(alt, rows, cols, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+    _clear_grid(sb, _SCROLLBACK_MAX, cols, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+    bytes_to_copy = 16 * (cols if cols < t.cols else t.cols)
+    # Retain the cursor row if shrinking would otherwise discard it.
+    # Never push primary screen lines into scrollback while in alt-screen.
+    skip = (t.cur_row + 1 - rows) if (not t.in_alt_screen and t.cur_row >= rows) else 0
+    alt_skip = (t.cur_row + 1 - rows) if (t.in_alt_screen and t.cur_row >= rows) else 0
+    i = 0
+    while i < rows:
+        if i + skip < t.rows:
+            @memcpy(cells + i * cols * 16, t.cells + (i + skip) * t.cols * 16, bytes_to_copy)
+        if i + alt_skip < t.rows:
+            @memcpy(alt + i * cols * 16, t.alt_cells + (i + alt_skip) * t.cols * 16, bytes_to_copy)
+        i += 1
+    i = 0
+    while i < t.sb_count:
+        @memcpy(sb + i * cols * 16, t.sb_buf + i * t.cols * 16, bytes_to_copy)
+        i += 1
+    i = 0
+    while i < skip:
+        @memcpy(sb + t.sb_head * cols * 16, t.cells + i * t.cols * 16, bytes_to_copy)
+        t.sb_head = t.sb_head + 1
+        if t.sb_head == _SCROLLBACK_MAX:
+            t.sb_head = 0
+        if t.sb_count < _SCROLLBACK_MAX:
+            t.sb_count = t.sb_count + 1
+        t.sb_pushed = t.sb_pushed + 1
+        i += 1
+    @free(t.cells)
+    @free(t.alt_cells)
+    @free(t.sb_buf)
+    @free(t.dirty_rows)
+    t.cells = cells
+    t.alt_cells = alt
+    t.sb_buf = sb
+    t.cols = cols
+    t.rows = rows
+    t.dirty_rows = @alloc(rows)
+    cur_skip = alt_skip if t.in_alt_screen else skip
+    t.cur_col = _bound(t.cur_col, cols)
+    t.cur_row = _bound(t.cur_row - cur_skip, rows)
+    t.saved_col = _bound(t.saved_col, cols)
+    t.saved_row = _bound(t.saved_row - cur_skip, rows)
+    t.main_saved_col = _bound(t.main_saved_col, cols)
+    t.main_saved_row = _bound(t.main_saved_row - skip, rows)
+    t.scroll_top = 0
+    t.scroll_bot = rows - 1
+    t.pending_wrap = False
+    xterm_mark_all_dirty(t)
+
+def xterm_free(t: XtermState):
+    if (t as word) == 0:
+        return
+    @free(t.cells)
+    @free(t.alt_cells)
+    @free(t.dirty_rows)
+    @free(t.sb_buf)
+    @free(t.csi_params)
+    @free(t.title_buf)
+    @free(t.reply_buf)
+    @free(t)
+
+@noalloc
+def xterm_cell_cp(t: XtermState, row: word, col: word) -> word:
+    if row < 0 or row >= t.rows or col < 0 or col >= t.cols:
+        return 32
+    return @load32(_active_grid(t) + (row * t.cols + col) * 16) & 0xffffffff
+
+@noalloc
+def xterm_cell_fg(t: XtermState, row: word, col: word) -> word:
+    if row < 0 or row >= t.rows or col < 0 or col >= t.cols:
+        return TERM_DEFAULT_FG
+    return @load32(_active_grid(t) + (row * t.cols + col) * 16 + 4) & 0xffffffff
+
+@noalloc
+def xterm_cell_bg(t: XtermState, row: word, col: word) -> word:
+    if row < 0 or row >= t.rows or col < 0 or col >= t.cols:
+        return TERM_DEFAULT_BG
+    return @load32(_active_grid(t) + (row * t.cols + col) * 16 + 8) & 0xffffffff
+
+@noalloc
+def xterm_cell_attrs(t: XtermState, row: word, col: word) -> word:
+    if row < 0 or row >= t.rows or col < 0 or col >= t.cols:
+        return 0
+    return @load32(_active_grid(t) + (row * t.cols + col) * 16 + 12) & 0xffffffff
+
+def xterm_title(t: XtermState) -> str:
+    if t.title_len <= 0:
+        return str_clone("")
+    out = alloc_bytes(t.title_len)
+    @memcpy(out.ptr, t.title_buf, t.title_len)
+    # Build str from bytes
+    s = @alloc(8 + t.title_len + 1)
+    @store64(s, t.title_len)
+    @memcpy(s + 8, out.ptr, t.title_len)
+    @store8(s + 8 + t.title_len, 0)
+    @free(out)
+    return s as str
+
+def xterm_take_replies(t: XtermState) -> bytes:
+    if t.reply_len <= 0:
+        return alloc_bytes(0)
+    out = alloc_bytes(t.reply_len)
+    @memcpy(out.ptr, t.reply_buf, t.reply_len)
+    t.reply_len = 0
+    return out
+
+@noalloc
+def _push_reply_bytes(t: XtermState, ptr: word, n: word):
+    i = 0
+    while i < n and t.reply_len < _REPLY_MAX:
+        @store8(t.reply_buf + t.reply_len, @load8(ptr + i))
+        t.reply_len = t.reply_len + 1
+        i += 1
+
+# ── Scrolling & Line Manipulation ────────────────────────────────────
+
+@noalloc
+def _scroll_up(t: XtermState, top: word, bot: word, lines: word):
+    if top < 0:
+        top = 0
+    if bot >= t.rows:
+        bot = t.rows - 1
+    if top > bot or lines <= 0:
+        return
+    span = bot - top + 1
+    n = lines if lines < span else span
+    row_bytes = t.cols * 16
+    grid = _active_grid(t)
+
+    # Push lines scrolled off top of primary full screen into scrollback ring!
+    if not t.in_alt_screen and top == 0 and bot == t.rows - 1:
+        k = 0
+        while k < n:
+            dst_sb = t.sb_buf + t.sb_head * row_bytes
+            @memcpy(dst_sb, grid + k * row_bytes, row_bytes)
+            t.sb_head = t.sb_head + 1
+            if t.sb_head >= _SCROLLBACK_MAX:
+                t.sb_head = 0
+            if t.sb_count < _SCROLLBACK_MAX:
+                t.sb_count = t.sb_count + 1
+            t.sb_pushed = t.sb_pushed + 1
+            k += 1
+
+    keep = bot - top + 1 - n
+    if keep > 0:
+        @memcpy(grid + top * row_bytes, grid + (top + n) * row_bytes, keep * row_bytes)
+        r = top
+        while r < top + keep:
+            _mark_row_dirty(t, r)
+            r += 1
+    r = bot - n + 1
+    while r <= bot:
+        _clear_row_range(t, r, 0, t.cols)
+        r += 1
+
+@noalloc
+def _scroll_down(t: XtermState, top: word, bot: word, lines: word):
+    if top < 0:
+        top = 0
+    if bot >= t.rows:
+        bot = t.rows - 1
+    if top > bot or lines <= 0:
+        return
+    span = bot - top + 1
+    n = lines if lines < span else span
+    row_bytes = t.cols * 16
+    grid = _active_grid(t)
+    r = bot
+    while r >= top + n:
+        @memcpy(grid + r * row_bytes, grid + (r - n) * row_bytes, row_bytes)
+        _mark_row_dirty(t, r)
+        r -= 1
+    while r >= top:
+        _clear_row_range(t, r, 0, t.cols)
+        r -= 1
+
+@noalloc
+def _linefeed(t: XtermState):
+    t.pending_wrap = False
+    if t.cur_row == t.scroll_bot:
+        _scroll_up(t, t.scroll_top, t.scroll_bot, 1)
+    elif t.cur_row + 1 < t.rows:
+        _mark_row_dirty(t, t.cur_row)
+        t.cur_row = t.cur_row + 1
+        _mark_row_dirty(t, t.cur_row)
+
+@noalloc
+def _reverse_index(t: XtermState):
+    t.pending_wrap = False
+    if t.cur_row == t.scroll_top:
+        _scroll_down(t, t.scroll_top, t.scroll_bot, 1)
+    elif t.cur_row > 0:
+        _mark_row_dirty(t, t.cur_row)
+        t.cur_row = t.cur_row - 1
+        _mark_row_dirty(t, t.cur_row)
+
+@noalloc
+def _put_codepoint(t: XtermState, cp: word):
+    if t.pending_wrap:
+        if t.auto_wrap:
+            t.cur_col = 0
+            _linefeed(t)
+        else:
+            t.pending_wrap = False
+            t.cur_col = t.cols - 1
+    cell = _active_grid(t) + (t.cur_row * t.cols + t.cur_col) * 16
+    @store32(cell + 0, cp)
+    @store32(cell + 4, t.fg_rgb)
+    @store32(cell + 8, t.bg_rgb)
+    @store32(cell + 12, t.attrs)
+    _mark_row_dirty(t, t.cur_row)
+    if t.cur_col + 1 >= t.cols:
+        t.pending_wrap = True
+    else:
+        t.cur_col = t.cur_col + 1
+
+# ── CSI & SGR Execution ──────────────────────────────────────────────
+
+@noalloc
+def _csi_param(t: XtermState, idx: word, def_val: word) -> word:
+    if idx >= t.csi_nparams:
+        return def_val
+    v = @load64(t.csi_params + idx * 8)
+    return def_val if v == 0 else v
+
+@noalloc
+def _csi_param_raw(t: XtermState, idx: word, def_val: word) -> word:
+    if idx >= t.csi_nparams:
+        return def_val
+    return @load64(t.csi_params + idx * 8)
+
+@noalloc
+def _apply_sgr(t: XtermState):
+    if t.csi_nparams == 0:
+        t.fg_rgb = TERM_DEFAULT_FG
+        t.bg_rgb = TERM_DEFAULT_BG
+        t.attrs = 0
+        return
+    i = 0
+    while i < t.csi_nparams:
+        p = @load64(t.csi_params + i * 8)
+        if p == 0:
+            t.fg_rgb = TERM_DEFAULT_FG
+            t.bg_rgb = TERM_DEFAULT_BG
+            t.attrs = 0
+        elif p == 1:
+            t.attrs = t.attrs | ATTR_BOLD
+        elif p == 2:
+            t.attrs = t.attrs | ATTR_DIM
+        elif p == 3:
+            t.attrs = t.attrs | ATTR_ITALIC
+        elif p == 4:
+            t.attrs = t.attrs | ATTR_UNDERLINE
+        elif p == 7:
+            t.attrs = t.attrs | ATTR_REVERSE
+        elif p == 8:
+            t.attrs = t.attrs | ATTR_HIDDEN
+        elif p == 9:
+            t.attrs = t.attrs | ATTR_STRIKE
+        elif p == 22:
+            t.attrs = t.attrs & ~(ATTR_BOLD | ATTR_DIM)
+        elif p == 23:
+            t.attrs = t.attrs & ~ATTR_ITALIC
+        elif p == 24:
+            t.attrs = t.attrs & ~ATTR_UNDERLINE
+        elif p == 27:
+            t.attrs = t.attrs & ~ATTR_REVERSE
+        elif p == 28:
+            t.attrs = t.attrs & ~ATTR_HIDDEN
+        elif p == 29:
+            t.attrs = t.attrs & ~ATTR_STRIKE
+        elif p >= 30 and p <= 37:
+            t.fg_rgb = xterm_color_256(p - 30)
+        elif p == 39:
+            t.fg_rgb = TERM_DEFAULT_FG
+        elif p >= 40 and p <= 47:
+            t.bg_rgb = xterm_color_256(p - 40)
+        elif p == 49:
+            t.bg_rgb = TERM_DEFAULT_BG
+        elif p >= 90 and p <= 97:
+            t.fg_rgb = xterm_color_256(p - 90 + 8)
+        elif p >= 100 and p <= 107:
+            t.bg_rgb = xterm_color_256(p - 100 + 8)
+        elif p == 38 or p == 48:
+            is_fg = p == 38
+            if i + 2 < t.csi_nparams and @load64(t.csi_params + (i + 1) * 8) == 5:
+                c = xterm_color_256(@load64(t.csi_params + (i + 2) * 8))
+                if is_fg:
+                    t.fg_rgb = c
+                else:
+                    t.bg_rgb = c
+                i += 2
+            elif i + 4 < t.csi_nparams and @load64(t.csi_params + (i + 1) * 8) == 2:
+                rv = @load64(t.csi_params + (i + 2) * 8) & 255
+                gv = @load64(t.csi_params + (i + 3) * 8) & 255
+                bv = @load64(t.csi_params + (i + 4) * 8) & 255
+                rgb = (rv << 16) | (gv << 8) | bv
+                if is_fg:
+                    t.fg_rgb = rgb
+                else:
+                    t.bg_rgb = rgb
+                i += 4
+        i += 1
+
+@noalloc
+def _set_dec_mode(t: XtermState, mode: word, enable: bool):
+    if mode == 1:
+        t.app_cursor_keys = enable
+    elif mode == 7:
+        t.auto_wrap = enable
+    elif mode == 25:
+        t.cursor_visible = enable
+        _mark_row_dirty(t, t.cur_row)
+    elif mode == 2004:
+        t.bracketed_paste = enable
+    elif mode == 47 or mode == 1047 or mode == 1049:
+        if enable and not t.in_alt_screen:
+            t.main_saved_col = t.cur_col
+            t.main_saved_row = t.cur_row
+            t.in_alt_screen = True
+            _clear_grid(t.alt_cells, t.rows, t.cols, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+            t.cur_col = 0
+            t.cur_row = 0
+            t.pending_wrap = False
+            t.scroll_top = 0
+            t.scroll_bot = t.rows - 1
+            xterm_mark_all_dirty(t)
+        elif not enable and t.in_alt_screen:
+            t.in_alt_screen = False
+            t.cur_col = t.main_saved_col
+            t.cur_row = t.main_saved_row
+            t.pending_wrap = False
+            t.scroll_top = 0
+            t.scroll_bot = t.rows - 1
+            xterm_mark_all_dirty(t)
+
+def _dispatch_csi(t: XtermState, final_ch: word):
+    if t.csi_has_digit or t.csi_nparams > 0:
+        if t.csi_nparams < _MAX_CSI_PARAMS:
+            @store64(t.csi_params + t.csi_nparams * 8, t.csi_cur_val)
+            t.csi_nparams = t.csi_nparams + 1
+
+    # DEC Private Mode (`CSI ? Pm h / l`)
+    if t.csi_priv == 63:
+        if final_ch == 104 or final_ch == 108:     # 'h' / 'l'
+            en = final_ch == 104
+            i = 0
+            while i < t.csi_nparams:
+                _set_dec_mode(t, @load64(t.csi_params + i * 8), en)
+                i += 1
+        return
+
+    # Secondary Device Attributes (`CSI > c`)
+    if t.csi_priv == 62:
+        if final_ch == 99:
+            da2 = b"\x1b[>0;10;1c"
+            _push_reply_bytes(t, da2.ptr, da2.len)
+        return
+
+    # DECSCUSR cursor shape (`CSI Ps SP q`)
+    if t.csi_inter == 32:
+        if final_ch == 113:
+            shape = _csi_param_raw(t, 0, 0)
+            if shape >= 0 and shape <= 6:
+                t.cursor_shape = shape
+                _mark_row_dirty(t, t.cur_row)
+        return
+
+    old_row = t.cur_row
+    if final_ch == 109:                             # 'm' SGR
+        _apply_sgr(t)
+        return
+    if final_ch == 65:                              # 'A' CUU
+        n = _csi_param(t, 0, 1)
+        t.cur_row = (t.cur_row - n) if t.cur_row >= n else 0
+        if t.cur_row < t.scroll_top and old_row >= t.scroll_top:
+            t.cur_row = t.scroll_top
+        t.pending_wrap = False
+    elif final_ch == 66:                            # 'B' CUD
+        n = _csi_param(t, 0, 1)
+        t.cur_row = t.cur_row + n
+        if t.cur_row >= t.rows:
+            t.cur_row = t.rows - 1
+        if t.cur_row > t.scroll_bot and old_row <= t.scroll_bot:
+            t.cur_row = t.scroll_bot
+        t.pending_wrap = False
+    elif final_ch == 67:                            # 'C' CUF
+        n = _csi_param(t, 0, 1)
+        t.cur_col = t.cur_col + n
+        if t.cur_col >= t.cols:
+            t.cur_col = t.cols - 1
+        t.pending_wrap = False
+    elif final_ch == 68:                            # 'D' CUB
+        n = _csi_param(t, 0, 1)
+        t.cur_col = (t.cur_col - n) if t.cur_col >= n else 0
+        t.pending_wrap = False
+    elif final_ch == 69:                            # 'E' CNL
+        n = _csi_param(t, 0, 1)
+        t.cur_row = t.cur_row + n
+        if t.cur_row >= t.rows:
+            t.cur_row = t.rows - 1
+        t.cur_col = 0
+        t.pending_wrap = False
+    elif final_ch == 70:                            # 'F' CPL
+        n = _csi_param(t, 0, 1)
+        t.cur_row = (t.cur_row - n) if t.cur_row >= n else 0
+        t.cur_col = 0
+        t.pending_wrap = False
+    elif final_ch == 71:                            # 'G' CHA
+        col = _csi_param(t, 0, 1) - 1
+        t.cur_col = col if col < t.cols else (t.cols - 1)
+        t.pending_wrap = False
+    elif final_ch == 72 or final_ch == 102:         # 'H' / 'f' CUP
+        r = _csi_param(t, 0, 1) - 1
+        c = _csi_param(t, 1, 1) - 1
+        t.cur_row = r if r < t.rows else (t.rows - 1)
+        t.cur_col = c if c < t.cols else (t.cols - 1)
+        t.pending_wrap = False
+    elif final_ch == 100:                           # 'd' VPA
+        r = _csi_param(t, 0, 1) - 1
+        t.cur_row = r if r < t.rows else (t.rows - 1)
+        t.pending_wrap = False
+    elif final_ch == 74:                            # 'J' ED (Erase Display)
+        mode = _csi_param_raw(t, 0, 0)
+        if mode == 0:
+            _clear_row_range(t, t.cur_row, t.cur_col, t.cols)
+            r = t.cur_row + 1
+            while r < t.rows:
+                _clear_row_range(t, r, 0, t.cols)
+                r += 1
+        elif mode == 1:
+            r = 0
+            while r < t.cur_row:
+                _clear_row_range(t, r, 0, t.cols)
+                r += 1
+            _clear_row_range(t, t.cur_row, 0, t.cur_col + 1)
+        elif mode == 2 or mode == 3:
+            r = 0
+            while r < t.rows:
+                _clear_row_range(t, r, 0, t.cols)
+                r += 1
+            if mode == 3:
+                t.sb_count = 0
+                t.sb_head = 0
+    elif final_ch == 75:                            # 'K' EL (Erase Line)
+        mode = _csi_param_raw(t, 0, 0)
+        if mode == 0:
+            _clear_row_range(t, t.cur_row, t.cur_col, t.cols)
+        elif mode == 1:
+            _clear_row_range(t, t.cur_row, 0, t.cur_col + 1)
+        elif mode == 2:
+            _clear_row_range(t, t.cur_row, 0, t.cols)
+    elif final_ch == 88:                            # 'X' ECH (Erase Chars)
+        n = _csi_param(t, 0, 1)
+        _clear_row_range(t, t.cur_row, t.cur_col, t.cur_col + n)
+    elif final_ch == 76:                            # 'L' IL (Insert Lines)
+        n = _csi_param(t, 0, 1)
+        if t.cur_row >= t.scroll_top and t.cur_row <= t.scroll_bot:
+            _scroll_down(t, t.cur_row, t.scroll_bot, n)
+    elif final_ch == 77:                            # 'M' DL (Delete Lines)
+        n = _csi_param(t, 0, 1)
+        if t.cur_row >= t.scroll_top and t.cur_row <= t.scroll_bot:
+            _scroll_up(t, t.cur_row, t.scroll_bot, n)
+    elif final_ch == 83:                            # 'S' SU (Scroll Up)
+        _scroll_up(t, t.scroll_top, t.scroll_bot, _csi_param(t, 0, 1))
+    elif final_ch == 84:                            # 'T' SD (Scroll Down)
+        _scroll_down(t, t.scroll_top, t.scroll_bot, _csi_param(t, 0, 1))
+    elif final_ch == 64:                            # '@' ICH (Insert Chars)
+        n = _csi_param(t, 0, 1)
+        base = _active_grid(t) + t.cur_row * t.cols * 16
+        c = t.cols - 1
+        while c >= t.cur_col + n:
+            @memcpy(base + c * 16, base + (c - n) * 16, 16)
+            c -= 1
+        _clear_row_range(t, t.cur_row, t.cur_col, t.cur_col + n)
+    elif final_ch == 80:                            # 'P' DCH (Delete Chars)
+        n = _csi_param(t, 0, 1)
+        base = _active_grid(t) + t.cur_row * t.cols * 16
+        c = t.cur_col
+        while c + n < t.cols:
+            @memcpy(base + c * 16, base + (c + n) * 16, 16)
+            c += 1
+        _clear_row_range(t, t.cur_row, t.cols - n, t.cols)
+    elif final_ch == 114:                           # 'r' DECSTBM (Set Scroll Margins)
+        top = _csi_param(t, 0, 1) - 1
+        bot = _csi_param(t, 1, t.rows) - 1
+        if bot >= t.rows:
+            bot = t.rows - 1
+        if top < 0:
+            top = 0
+        if top < bot:
+            t.scroll_top = top
+            t.scroll_bot = bot
+            t.cur_row = 0
+            t.cur_col = 0
+            t.pending_wrap = False
+    elif final_ch == 115:                           # 's' SCP
+        t.saved_col = t.cur_col
+        t.saved_row = t.cur_row
+    elif final_ch == 117:                           # 'u' RCP
+        t.cur_col = t.saved_col
+        t.cur_row = t.saved_row
+        t.pending_wrap = False
+    elif final_ch == 110:                           # 'n' DSR (Device Status Report)
+        mode = _csi_param_raw(t, 0, 0)
+        if mode == 6:
+            rs = int_to_str(t.cur_row + 1)
+            cs = int_to_str(t.cur_col + 1)
+            rep = str_concat("\x1b[", rs, ";", cs, "R")
+            rb = to_bytes(rep)
+            _push_reply_bytes(t, rb.ptr, rb.len)
+            @free(rb)
+            @free(rep)
+            @free(rs)
+            @free(cs)
+        elif mode == 5:
+            ok_rep = b"\x1b[0n"
+            _push_reply_bytes(t, ok_rep.ptr, ok_rep.len)
+    elif final_ch == 99:                            # 'c' DA1 (Primary Device Attributes)
+        da = b"\x1b[?62;22c"
+        _push_reply_bytes(t, da.ptr, da.len)
+
+    _mark_row_dirty(t, old_row)
+    _mark_row_dirty(t, t.cur_row)
+
+def _feed_byte(t: XtermState, b: word):
+    # Handle C0 controls anywhere except inside OSC text
+    if t.pstate == _ST_OSC:
+        if b == 7:                                  # BEL terminates OSC
+            if t.osc_in_text and (t.osc_param == 0 or t.osc_param == 2):
+                t.title_seq = t.title_seq + 1
+            t.pstate = _ST_GROUND
+            return
+        if b == 27:                                 # ESC (start of ST `ESC \`)
+            t.pstate = _ST_OSC_ESC
+            return
+        if not t.osc_in_text:
+            if b == 59:                             # ';'
+                t.osc_in_text = True
+                if t.osc_param == 0 or t.osc_param == 2:
+                    t.title_len = 0
+            elif b >= 48 and b <= 57:
+                t.osc_param = t.osc_param * 10 + (b - 48)
+        else:
+            if (t.osc_param == 0 or t.osc_param == 2) and t.title_len < _TITLE_MAX - 1:
+                @store8(t.title_buf + t.title_len, b)
+                t.title_len = t.title_len + 1
+        return
+
+    if t.pstate == _ST_OSC_ESC:
+        if t.osc_in_text and (t.osc_param == 0 or t.osc_param == 2):
+            t.title_seq = t.title_seq + 1
+        t.pstate = _ST_GROUND
+        return
+
+    if t.pstate == _ST_ESC:
+        if b == 91:                                 # '[' -> CSI
+            t.pstate = _ST_CSI
+            t.csi_priv = 0
+            t.csi_inter = 0
+            t.csi_nparams = 0
+            t.csi_cur_val = 0
+            t.csi_has_digit = False
+            return
+        if b == 93:                                 # ']' -> OSC
+            t.pstate = _ST_OSC
+            t.osc_param = 0
+            t.osc_in_text = False
+            return
+        if b == 55:                                 # '7' DECSC
+            t.saved_col = t.cur_col
+            t.saved_row = t.cur_row
+            t.saved_fg = t.fg_rgb
+            t.saved_bg = t.bg_rgb
+            t.saved_attrs = t.attrs
+        elif b == 56:                               # '8' DECRC
+            _mark_row_dirty(t, t.cur_row)
+            t.cur_col = t.saved_col
+            t.cur_row = t.saved_row
+            t.fg_rgb = t.saved_fg
+            t.bg_rgb = t.saved_bg
+            t.attrs = t.saved_attrs
+            t.pending_wrap = False
+            _mark_row_dirty(t, t.cur_row)
+        elif b == 68:                               # 'D' IND
+            _linefeed(t)
+        elif b == 77:                               # 'M' RI
+            _reverse_index(t)
+        elif b == 69:                               # 'E' NEL
+            t.cur_col = 0
+            _linefeed(t)
+        elif b == 99:                               # 'c' RIS (Full Reset)
+            t.in_alt_screen = False
+            t.fg_rgb = TERM_DEFAULT_FG
+            t.bg_rgb = TERM_DEFAULT_BG
+            t.attrs = 0
+            t.cur_col = 0
+            t.cur_row = 0
+            t.saved_col = 0
+            t.saved_row = 0
+            t.saved_fg = TERM_DEFAULT_FG
+            t.saved_bg = TERM_DEFAULT_BG
+            t.saved_attrs = 0
+            t.pending_wrap = False
+            t.scroll_top = 0
+            t.scroll_bot = t.rows - 1
+            t.cursor_visible = True
+            t.cursor_shape = 0
+            t.auto_wrap = True
+            t.app_cursor_keys = False
+            t.bracketed_paste = False
+            t.title_len = 0
+            t.title_seq = t.title_seq + 1
+            _clear_grid(t.cells, t.rows, t.cols, TERM_DEFAULT_FG, TERM_DEFAULT_BG)
+            xterm_mark_all_dirty(t)
+        t.pstate = _ST_GROUND
+        return
+
+    if t.pstate == _ST_CSI:
+        if b >= 48 and b <= 57:                     # '0'..'9'
+            t.csi_cur_val = t.csi_cur_val * 10 + (b - 48)
+            t.csi_has_digit = True
+            return
+        if b == 59:                                 # ';'
+            if t.csi_nparams < _MAX_CSI_PARAMS:
+                @store64(t.csi_params + t.csi_nparams * 8, t.csi_cur_val)
+                t.csi_nparams = t.csi_nparams + 1
+            t.csi_cur_val = 0
+            t.csi_has_digit = False
+            return
+        if b == 63 or b == 62 or b == 61:           # '?' / '>' / '='
+            t.csi_priv = b
+            return
+        if b >= 0x20 and b <= 0x2f:                 # Intermediate byte (e.g. SP for DECSCUSR)
+            t.csi_inter = b
+            return
+        if b >= 0x40 and b <= 0x7e:                 # Final byte
+            _dispatch_csi(t, b)
+            t.pstate = _ST_GROUND
+            return
+        if b == 27:
+            t.pstate = _ST_ESC
+            return
+        return
+
+    # ── Ground state (C0 controls + streaming UTF-8 printable chars) ──
+    if b == 27:                                     # ESC
+        t.pstate = _ST_ESC
+        t.utf8_rem = 0
+        return
+    if b == 13:                                     # CR
+        _mark_row_dirty(t, t.cur_row)
+        t.cur_col = 0
+        t.pending_wrap = False
+        return
+    if b == 10 or b == 11 or b == 12:               # LF / VT / FF
+        _linefeed(t)
+        return
+    if b == 8:                                      # BS
+        _mark_row_dirty(t, t.cur_row)
+        if t.pending_wrap:
+            t.pending_wrap = False
+        elif t.cur_col > 0:
+            t.cur_col = t.cur_col - 1
+        return
+    if b == 9:                                      # HT (8-col tab stop)
+        _mark_row_dirty(t, t.cur_row)
+        t.pending_wrap = False
+        nxt = (t.cur_col + 8) & -8
+        t.cur_col = nxt if nxt < t.cols else (t.cols - 1)
+        return
+    if b == 7:                                      # BEL
+        t.bell_count = t.bell_count + 1
+        return
+    if b < 0x20:                                    # Ignore NUL/other C0
+        return
+
+    # Streaming UTF-8 decoder
+    if b < 0x80:
+        t.utf8_rem = 0
+        _put_codepoint(t, b)
+        return
+    if t.utf8_rem > 0 and (b & 0xc0) == 0x80:
+        t.utf8_cp = (t.utf8_cp << 6) | (b & 0x3f)
+        t.utf8_rem = t.utf8_rem - 1
+        if t.utf8_rem == 0:
+            _put_codepoint(t, t.utf8_cp)
+        return
+    if (b & 0xe0) == 0xc0:
+        t.utf8_cp = b & 0x1f
+        t.utf8_rem = 1
+    elif (b & 0xf0) == 0xe0:
+        t.utf8_cp = b & 0x0f
+        t.utf8_rem = 2
+    elif (b & 0xf8) == 0xf0:
+        t.utf8_cp = b & 0x07
+        t.utf8_rem = 3
+    else:
+        t.utf8_rem = 0
+
+def xterm_feed(t: XtermState, data: bytes):
+    i = 0
+    while i < data.len:
+        _feed_byte(t, @load8(data.ptr + i))
+        i += 1
+
+# Zero-allocation CRLF-normalizing streaming feed directly from a raw buffer.
+def xterm_output_ptr(grid: XtermState, ptr: word, n: word, last_cr: bool) -> bool:
+    i = 0
+    cr = last_cr
+    while i < n:
+        b = @load8(ptr + i) & 255
+        if b == 10 and not cr:
+            _feed_byte(grid, 13)
+        _feed_byte(grid, b)
+        cr = b == 13
+        i += 1
+    return cr
+
+# Preserve CRLF across Wire message boundaries. The interactive shell and
+# line-oriented tools both share this terminal stream.
+def xterm_output(grid: XtermState, data: bytes, last_cr: bool) -> bool:
+    if data.len == 0:
+        return last_cr
+    return xterm_output_ptr(grid, data.ptr, data.len, last_cr)

@@ -1,6 +1,7 @@
 import type { KernelHandle } from "unkernel/web";
-import { arm64Build, type Cvmfs } from "./cvmfs/filesystem.ts";
-import { GuestArchives } from "./archives/guest.ts";
+import type { CvmfsActivity } from "./cvmfs/activity.ts";
+import type { Cvmfs } from "./cvmfs/filesystem.ts";
+import { GuestArchives, matchesActiveArch } from "./archives/guest.ts";
 import { fileArchive, RemoteArchive } from "./archives/image.ts";
 import { ArchiveStorage } from "./archives/storage.ts";
 
@@ -17,11 +18,14 @@ export interface DownloadStatus {
 
 export class ContainerDownloads {
   private guest?: GuestArchives;
+  private readonly activity?: CvmfsActivity;
   private readonly storage = ArchiveStorage.open().catch(() => undefined);
   private readonly remote = new Map<string, RemoteArchive>();
   private readonly tasks = new Map<string, AbortController>();
   private readonly statuses = new Map<string, DownloadStatus>();
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
+
+  constructor(activity?: CvmfsActivity) { this.activity = activity; }
 
   private readonly opening = new Map<string, Promise<string>>();
   private readonly retryAfter = new Map<string, number>();
@@ -56,12 +60,26 @@ export class ContainerDownloads {
     return activeImage(build);
   }
 
+  async resolveContainerRoot(build: string, cvmfsFallback: string): Promise<string> {
+    const guest = this.guest;
+    if (!guest || !matchesActiveArch(build)) return cvmfsFallback;
+    if (this.status(build).mode === "CVMFS") return cvmfsFallback;
+    const existing = guest.mountedPath(build);
+    if (existing) return existing;
+    try {
+      await this.resolve(build);
+      return guest.mountedPath(build) ?? cvmfsFallback;
+    } catch {
+      return cvmfsFallback;
+    }
+  }
+
   async connect(vm: KernelHandle, fs: Cvmfs) {
     this.guest = new GuestArchives(vm);
     const storage = await this.storage;
     if (!storage) return;
     for await (const build of storage.builds()) {
-      if (!arm64Build.test(build)) continue;
+      if (!matchesActiveArch(build)) continue;
       try {
         const info = await storage.info(build);
         if (!info) continue;
@@ -95,7 +113,7 @@ export class ContainerDownloads {
 
   async start(build: string, action: "stream" | "save" | "cvmfs", mirror: Mirror, file?: File, automatic = false) {
     const guest = this.guest;
-    if (!guest || this.tasks.has(build) || !arm64Build.test(build)) return;
+    if (!guest || this.tasks.has(build) || !matchesActiveArch(build)) return;
     if (action === "save" && !file && !this.status(build).saved && this.status(build).mode === "auto") {
       // Selecting Save before launch also reuses ranges from earlier sessions,
       // and keeps demand reads on the archive while the full save is in flight.
@@ -119,7 +137,7 @@ export class ContainerDownloads {
         if (previous.saved) await storage?.enable(build, false);
         final = { state: "idle", mode: "CVMFS" };
       } else if (action === "stream") {
-        const source = await RemoteArchive.open(chosen, job.signal);
+        const source = await RemoteArchive.open(chosen, job.signal, this.activity);
         job.signal.throwIfAborted();
         await guest.use(build, source);
         this.remote.set(build, source);

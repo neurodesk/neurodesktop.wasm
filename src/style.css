@@ -51,7 +51,7 @@ body {
 .topbar {
   --toolbar-safe-bottom: env(safe-area-inset-bottom, 0px);
   position: relative;
-  z-index: 10;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -191,7 +191,7 @@ summary::-webkit-details-marker { display: none; }
    next to the toolbar (so touch users see the same single copy). */
 .transfer-stats {
   position: absolute;
-  z-index: 2;
+  z-index: 65;
   bottom: calc(100% + .5rem);
   right: var(--edge);
   display: grid;
@@ -314,6 +314,7 @@ main { position: relative; min-height: 0; background: #000; }
 #boot:has(#desktop-progress:not([hidden])) #boot-progress { display: none; }
 #boot {
   position: absolute;
+  z-index: 100;
   inset: 0;
   display: grid;
   place-content: center;
@@ -588,7 +589,7 @@ button.link:hover { background: transparent; color: var(--text); }
 /* Non-modal notices over the desktop */
 #notices {
   position: absolute;
-  z-index: 5;
+  z-index: 55;
   right: max(.75rem, env(safe-area-inset-right));
   bottom: .75rem;
   display: flex;

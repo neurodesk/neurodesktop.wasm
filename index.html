@@ -158,7 +158,7 @@
         <details id="transfers" name="toolbar-panel" data-active="false">
           <summary>
             <span class="transfer-dot" aria-hidden="true"></span>
-            <span class="transfer-label">CVMFS</span>
+            <span class="transfer-label">Downloads</span>
             <span id="transfer-current">idle</span>
             <span class="transfer-stats">
               <span class="transfer-stat"><span class="transfer-stat-label">Rate</span> <span><span id="transfer-rate">0 B/s</span> · <span id="transfer-frequency">0.0 req/s</span></span></span>
@@ -167,9 +167,9 @@
           </summary>
           <div class="panel">
             <button id="cache-open" type="button">Manage cache</button>
-            <h2 id="transfer-history-heading">Recent files <span class="transfer-hint">last 100 loaded</span></h2>
+            <h2 id="transfer-history-heading">Recent downloads <span class="transfer-hint">last 100 transfers</span></h2>
             <ol id="transfer-history" aria-labelledby="transfer-history-heading"></ol>
-            <p class="transfer-empty">No CVMFS files fetched yet. Files appear here as applications read from <code>/cvmfs</code>.</p>
+            <p class="transfer-empty">No downloads yet. CVMFS files and streamed <code>.simg</code> archive ranges appear here as containers load.</p>
           </div>
         </details>
         <details id="diagnostics" name="toolbar-panel">

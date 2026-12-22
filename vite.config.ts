@@ -7,6 +7,22 @@ import { defineConfig } from "vite";
 
 export default defineConfig(({ command }) => ({
   base: "./",
+  server: {
+    host: true,
+    allowedHosts: true,
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+    },
+  },
+  preview: {
+    host: true,
+    allowedHosts: true,
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+    },
+  },
   build: {
     target: "esnext",
     rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html", "jupyter.html"] },

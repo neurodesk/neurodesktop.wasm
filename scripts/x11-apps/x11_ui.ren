@@ -1,0 +1,1172 @@
+# Shared pure-Ren Linux/x86_64 X11 HiDPI toolkit + Anti-Aliased Font & Icon Engine
+# for native Neurodesktop Web apps (`neuro-term`, `neuro-files`) running inside
+# linuxemu's pure-Ren WebGPU Window Manager (`wm.ren` + `x11.ren`).
+
+import @platform/sys as sys
+from @std/buf import ByteBuf
+from @std/str import from_ptr
+
+# Linux x86_64 syscall numbers
+const SYS_READ = 0
+const SYS_WRITE = 1
+const SYS_CLOSE = 3
+const SYS_POLL = 7
+const SYS_IOCTL = 16
+const SYS_DUP2 = 33
+const SYS_NANOSLEEP = 35
+const SYS_SOCKET = 41
+const SYS_CONNECT = 42
+const SYS_FORK = 57
+const SYS_EXECVE = 59
+const SYS_EXIT = 60
+const SYS_WAIT4 = 61
+const SYS_KILL = 62
+const SYS_FCNTL = 72
+const SYS_CHDIR = 80
+const SYS_SETSID = 112
+const SYS_GETDENTS64 = 217
+const SYS_OPENAT = 257
+const SYS_NEWFSTATAT = 262
+
+def linux_sys(nr: word, a1: word, a2: word, a3: word, a4: word, a5: word, a6: word) -> word:
+    if nr == SYS_READ: return @syscall(0 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_WRITE: return @syscall(1 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_CLOSE: return @syscall(3 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_POLL: return @syscall(7 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_IOCTL: return @syscall(16 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_DUP2: return @syscall(33 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_NANOSLEEP: return @syscall(35 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_SOCKET: return @syscall(41 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_CONNECT: return @syscall(42 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_FORK: return @syscall(57 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_EXECVE: return @syscall(59 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_EXIT: return @syscall(60 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_WAIT4: return @syscall(61 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_KILL: return @syscall(62 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_FCNTL: return @syscall(72 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_CHDIR: return @syscall(80 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_SETSID: return @syscall(112 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_GETDENTS64: return @syscall(217 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_OPENAT: return @syscall(257 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    if nr == SYS_NEWFSTATAT: return @syscall(262 as sys.Syscall, a1, a2, a3, a4, a5, a6)
+    return -38
+
+# Event kinds decoded from X11 wire packets
+const XEV_NONE = 0
+const XEV_KEY_DOWN = 2
+const XEV_KEY_UP = 3
+const XEV_BTN_DOWN = 4
+const XEV_BTN_UP = 5
+const XEV_MOTION = 6
+const XEV_FOCUS_IN = 9
+const XEV_FOCUS_OUT = 10
+const XEV_EXPOSE = 12
+const XEV_CONFIGURE = 22
+const XEV_CLOSE = 33
+
+struct X11Event:
+    kind: word
+    detail: word    # keycode or button (1=left, 3=right, 4=wheel up, 5=wheel down)
+    x: word         # logical coordinates
+    y: word
+    state: word     # modifier bits: 1=Shift, 4=Ctrl, 8=Alt
+    w: word         # logical size
+    h: word
+
+struct X11Win:
+    fd: word
+    wid: word
+    gc: word
+    root: word
+    w: word         # logical width
+    h: word         # logical height
+    scale: word     # 1 or 2 physical DPR
+    pw: word        # physical width (w * scale)
+    ph: word        # physical height (h * scale)
+    fb: word        # BGRA physical pixel buffer (pw * ph * 4 bytes)
+    fb_cap: word
+    wm_protocols: word
+    wm_delete: word
+    focused: bool
+    rx_buf: ByteBuf
+    tx_buf: ByteBuf
+    closed: bool
+
+def x11_detect_scale() -> word:
+    # Read /proc/self/environ or check NEURO_SCALE=2
+    p = @alloc(32)
+    s = "/proc/self/environ"
+    @memcpy(p, s.ptr, s.len)
+    @store8(p + s.len, 0)
+    fd = linux_sys(SYS_OPENAT, -100, p, 0, 0, 0, 0)
+    @release(p, 32)
+    if fd < 0:
+        return 2
+    buf = @alloc(4096)
+    n = linux_sys(SYS_READ, fd, buf, 4096, 0, 0, 0)
+    linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    res = 2
+    if n > 0:
+        needle = "NEURO_SCALE="
+        i = 0
+        while i + needle.len < n:
+            if i == 0 or (@load8(buf + i - 1) & 255) == 0:
+                ok = True
+                j = 0
+                while j < needle.len:
+                    if (@load8(buf + i + j) & 255) != (@load8(needle.ptr + j) & 255):
+                        ok = False
+                        break
+                    j += 1
+                if ok:
+                    v = @load8(buf + i + needle.len) & 255
+                    res = 1 if v == '1' else 2
+                    break
+            i += 1
+    @release(buf, 4096)
+    return res
+
+def _x11_write_all(fd: word, ptr: word, n: word) -> bool:
+    off = 0
+    while off < n:
+        w = linux_sys(SYS_WRITE, fd, ptr + off, n - off, 0, 0, 0)
+        if w > 0:
+            off += w
+        elif w == -11 or w == -4:
+            # EAGAIN / EINTR: yield briefly
+            ts = @alloc(16)
+            @store64(ts + 0, 0)
+            @store64(ts + 8, 1000000)
+            linux_sys(SYS_NANOSLEEP, ts, 0, 0, 0, 0, 0)
+            @release(ts, 16)
+        else:
+            return False
+    return True
+
+def _x11_read_exact(fd: word, dst: word, n: word) -> bool:
+    off = 0
+    while off < n:
+        r = linux_sys(SYS_READ, fd, dst + off, n - off, 0, 0, 0)
+        if r > 0:
+            off += r
+        elif r == -11 or r == -4:
+            ts = @alloc(16)
+            @store64(ts + 0, 0)
+            @store64(ts + 8, 1000000)
+            linux_sys(SYS_NANOSLEEP, ts, 0, 0, 0, 0, 0)
+            @release(ts, 16)
+        else:
+            return False
+    return True
+
+def _x11_intern_atom(fd: word, name: str) -> word:
+    pad = (4 - (name.len & 3)) & 3
+    wlen = (8 + name.len + pad) // 4
+    b = ByteBuf.with_cap(wlen * 4)
+    b.push_byte(16) # InternAtom
+    b.push_byte(0)
+    b.push_u16_le(wlen)
+    b.push_u16_le(name.len)
+    b.push_u16_le(0)
+    b.push_mem(name.ptr, name.len)
+    b.push_zeros(pad)
+    ok = _x11_write_all(fd, b.data, b.len)
+    @free(b)
+    if not ok:
+        return 0
+    rep = @alloc(32)
+    atom = 0
+    if _x11_read_exact(fd, rep, 32):
+        if (@load8(rep) & 255) == 1:
+            atom = @load32(rep + 8) & 0xffffffff
+    @release(rep, 32)
+    return atom
+
+def _x11_push_set_title(b: ByteBuf, wid: word, title: str):
+    pad = (4 - (title.len & 3)) & 3
+    wlen = (24 + title.len + pad) // 4
+    b.push_byte(18) # ChangeProperty
+    b.push_byte(0)  # PropModeReplace
+    b.push_u16_le(wlen)
+    b.push_u32_le(wid)
+    b.push_u32_le(39) # XA_WM_NAME
+    b.push_u32_le(31) # XA_STRING
+    b.push_byte(8)    # format 8
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(title.len)
+    b.push_mem(title.ptr, title.len)
+    b.push_zeros(pad)
+
+def x11_set_title(win: X11Win, title: str):
+    if win.closed or title.len == 0:
+        return
+    b = ByteBuf.with_cap(32 + title.len)
+    _x11_push_set_title(b, win.wid, title)
+    _x11_write_all(win.fd, b.data, b.len)
+    @free(b)
+
+def x11_resize_fb(win: X11Win, w: word, h: word):
+    if w < 16 or h < 16:
+        return
+    win.w = w
+    win.h = h
+    win.pw = w * win.scale
+    win.ph = h * win.scale
+    need = win.pw * win.ph * 4
+    if win.fb == 0 or win.fb_cap < need:
+        if win.fb != 0:
+            @release(win.fb, win.fb_cap)
+        win.fb = @alloc(need)
+        win.fb_cap = need
+
+def x11_open(title: str, w: word, h: word, x: word, y: word) -> X11Win:
+    fd = linux_sys(SYS_SOCKET, 1, 1, 0, 0, 0, 0) # AF_UNIX, SOCK_STREAM
+    if fd < 0:
+        return 0 as X11Win
+    sa = @alloc(64)
+    @store16(sa + 0, 1)  # AF_UNIX
+    @store8(sa + 2, 0)   # abstract namespace \0/tmp/.X11-unix/X0
+    xp = "/tmp/.X11-unix/X0"
+    @memcpy(sa + 3, xp.ptr, xp.len)
+    rc = linux_sys(SYS_CONNECT, fd, sa, 3 + xp.len, 0, 0, 0)
+    if rc < 0:
+        @memcpy(sa + 2, xp.ptr, xp.len)
+        @store8(sa + 2 + xp.len, 0)
+        rc = linux_sys(SYS_CONNECT, fd, sa, 2 + xp.len + 1, 0, 0, 0)
+    @release(sa, 64)
+    if rc < 0:
+        linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+        return 0 as X11Win
+
+    # X11 setup handshake
+    setup = @alloc(12)
+    @store8(setup + 0, 'l')
+    @store8(setup + 1, 0)
+    @store16(setup + 2, 11)
+    @store16(setup + 4, 0)
+    @store16(setup + 6, 0)
+    @store16(setup + 8, 0)
+    @store16(setup + 10, 0)
+    _x11_write_all(fd, setup, 12)
+    @release(setup, 12)
+
+    hdr = @alloc(8)
+    if not _x11_read_exact(fd, hdr, 8) or (@load8(hdr) & 255) != 1:
+        @release(hdr, 8)
+        linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+        return 0 as X11Win
+    extra = (@load16(hdr + 6) & 0xffff) * 4
+    @release(hdr, 8)
+    body = @alloc(extra if extra > 0 else 64)
+    if extra > 0:
+        _x11_read_exact(fd, body, extra)
+    id_base = @load32(body + 4) & 0xffffffff
+    vlen = @load16(body + 16) & 0xffff
+    nfmt = @load8(body + 21) & 255
+    vpad = (vlen + 3) & -4
+    scr_off = 32 + vpad + nfmt * 8
+    root = @load32(body + scr_off) & 0xffffffff if scr_off + 4 <= extra else 0x00000100
+    root_w = @load16(body + scr_off + 20) & 0xffff if scr_off + 24 <= extra else 0
+    root_h = @load16(body + scr_off + 22) & 0xffff if scr_off + 24 <= extra else 0
+    @release(body, extra if extra > 0 else 64)
+
+    # Fit initial window dimensions to the actual X11 root screen before allocating the
+    # framebuffer so phone/compact screens never allocate a giant 828x522@2x (6.9 MiB) buffer!
+    if root_w >= 320 and root_h >= 200:
+        if root_w < 700:
+            w = root_w
+            h = root_h - 36
+            if h < 160: h = 160
+            x = 0
+            y = 36
+        else:
+            if w > root_w - 24: w = root_w - 24
+            if h > root_h - 60: h = root_h - 60
+
+    wid = id_base + 1
+    gc = id_base + 2
+    wm_proto = _x11_intern_atom(fd, "WM_PROTOCOLS")
+    wm_del = _x11_intern_atom(fd, "WM_DELETE_WINDOW")
+    neuro_scale_atom = _x11_intern_atom(fd, "_NEURO_SCALE")
+    scale = 1 if (root_w >= 320 and root_w < 700) else x11_detect_scale()
+
+    # CreateWindow + CreateGC + SetTitle + _NEURO_SCALE + WM_PROTOCOLS + MapWindow
+    b = ByteBuf.with_cap(320)
+    ev_mask = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000008 | 0x00000040 | 0x00008000 | 0x00020000 | 0x00200000
+    b.push_byte(1); b.push_byte(24); b.push_u16_le(9)
+    b.push_u32_le(wid); b.push_u32_le(root)
+    b.push_u16_le(x); b.push_u16_le(y); b.push_u16_le(w); b.push_u16_le(h)
+    b.push_u16_le(0); b.push_u16_le(1); b.push_u32_le(0x21)
+    b.push_u32_le(0x00000800) # CWEventMask
+    b.push_u32_le(ev_mask)
+    # CreateGC (op=55, len=4 words = 16B)
+    b.push_byte(55); b.push_byte(0); b.push_u16_le(4)
+    b.push_u32_le(gc); b.push_u32_le(wid); b.push_u32_le(0)
+    # Set WM_NAME
+    _x11_push_set_title(b, wid, title)
+    # Set _NEURO_SCALE = scale (CARDINAL=6)
+    if neuro_scale_atom != 0:
+        b.push_byte(18); b.push_byte(0); b.push_u16_le(7)
+        b.push_u32_le(wid); b.push_u32_le(neuro_scale_atom); b.push_u32_le(6)
+        b.push_byte(32); b.push_byte(0); b.push_u16_le(0)
+        b.push_u32_le(1); b.push_u32_le(scale)
+    # Set WM_PROTOCOLS = [WM_DELETE_WINDOW]
+    if wm_proto != 0 and wm_del != 0:
+        b.push_byte(18); b.push_byte(0); b.push_u16_le(7)
+        b.push_u32_le(wid); b.push_u32_le(wm_proto); b.push_u32_le(4)
+        b.push_byte(32); b.push_byte(0); b.push_u16_le(0)
+        b.push_u32_le(1); b.push_u32_le(wm_del)
+    # MapWindow (op=8)
+    b.push_byte(8); b.push_byte(0); b.push_u16_le(2); b.push_u32_le(wid)
+    _x11_write_all(fd, b.data, b.len)
+    @free(b)
+
+    linux_sys(SYS_FCNTL, fd, 4, 2048, 0, 0, 0) # O_NONBLOCK
+    pw = w * scale
+    ph = h * scale
+    fb_sz = pw * ph * 4
+    win = X11Win(fd, wid, gc, root, w, h, scale, pw, ph, @alloc(fb_sz), fb_sz, wm_proto, wm_del, True, ByteBuf.with_cap(512), ByteBuf.with_cap(262144), False)
+    return win
+
+def x11_close(win: X11Win):
+    if (win as word) == 0:
+        return
+    if not win.closed:
+        b = ByteBuf.with_cap(8)
+        b.push_byte(4); b.push_byte(0); b.push_u16_le(2); b.push_u32_le(win.wid)
+        _x11_write_all(win.fd, b.data, b.len)
+        @free(b)
+        linux_sys(SYS_CLOSE, win.fd, 0, 0, 0, 0, 0)
+        win.closed = True
+
+def x11_pump_rx(win: X11Win):
+    tmp = @alloc(2048)
+    defer @release(tmp, 2048)
+    while True:
+        r = linux_sys(SYS_READ, win.fd, tmp, 2048, 0, 0, 0)
+        if r > 0:
+            win.rx_buf.push_mem(tmp, r)
+        elif r == 0:
+            win.closed = True
+            break
+        else:
+            break
+
+def x11_pop_event(win: X11Win, out: X11Event) -> bool:
+    out.kind = XEV_NONE
+    while win.rx_buf.len >= 32:
+        p = win.rx_buf.data
+        code = @load8(p + 0) & 127
+        detail = @load8(p + 1) & 255
+        if code == 1:
+            ext = (@load32(p + 4) & 0xffffffff) * 4
+            tot = 32 + ext
+            if win.rx_buf.len < tot:
+                return False
+            rem = win.rx_buf.len - tot
+            if rem > 0:
+                @memcpy(p, p + tot, rem)
+            win.rx_buf.len = rem
+            continue
+        if code == XEV_KEY_DOWN or code == XEV_KEY_UP or code == XEV_BTN_DOWN or code == XEV_BTN_UP or code == XEV_MOTION:
+            out.kind = code
+            out.detail = detail
+            out.x = ((@load16(p + 24) & 0xffff) << 48) >> 48
+            out.y = ((@load16(p + 26) & 0xffff) << 48) >> 48
+            out.state = @load16(p + 28) & 0xffff
+        elif code == XEV_FOCUS_IN:
+            win.focused = True
+            out.kind = XEV_FOCUS_IN
+        elif code == XEV_FOCUS_OUT:
+            win.focused = False
+            out.kind = XEV_FOCUS_OUT
+        elif code == XEV_EXPOSE:
+            out.kind = XEV_EXPOSE
+        elif code == XEV_CONFIGURE:
+            out.kind = XEV_CONFIGURE
+            out.w = @load16(p + 20) & 0xffff
+            out.h = @load16(p + 22) & 0xffff
+        elif code == XEV_CLOSE:
+            atom = @load32(p + 12) & 0xffffffff
+            if atom == win.wm_delete or win.wm_delete == 0:
+                out.kind = XEV_CLOSE
+        rem = win.rx_buf.len - 32
+        if rem > 0:
+            @memcpy(p, p + 32, rem)
+        win.rx_buf.len = rem
+        if out.kind != XEV_NONE:
+            return True
+    return False
+
+# Blit physical band [ly0*scale, (ly0+lh)*scale) to X11 via a single atomic ZPixmap PutImage
+# (uses BIG-REQUESTS 32-bit length when > 64KB so the entire frame uploads in ONE WebGPU writeTexture!)
+def x11_present_rows(win: X11Win, ly0: word, lh: word):
+    if win.closed or win.pw <= 0 or win.ph <= 0 or lh <= 0:
+        return
+    y0 = ly0 * win.scale
+    h = lh * win.scale
+    if y0 < 0:
+        h += y0
+        y0 = 0
+    if y0 + h > win.ph:
+        h = win.ph - y0
+    if h <= 0:
+        return
+    row_bytes = win.pw * 4
+    dbytes = h * row_bytes
+    wlen = 6 + (dbytes // 4)
+    b = win.tx_buf
+    b.len = 0
+    b.reserve(28)
+    b.push_byte(72)   # PutImage
+    b.push_byte(2)    # ZPixmap
+    if wlen <= 65535:
+        b.push_u16_le(wlen)
+    else:
+        b.push_u16_le(0)
+        b.push_u32_le(7 + (dbytes // 4))
+    b.push_u32_le(win.wid)
+    b.push_u32_le(win.gc)
+    b.push_u16_le(win.pw)
+    b.push_u16_le(h)
+    b.push_u16_le(0)
+    b.push_u16_le(y0)
+    b.push_byte(0)    # left_pad
+    b.push_byte(24)   # depth
+    b.push_u16_le(0)
+    _x11_write_all(win.fd, b.data, b.len)
+    _x11_write_all(win.fd, win.fb + y0 * row_bytes, dbytes)
+
+def x11_present_all(win: X11Win):
+    x11_present_rows(win, 0, win.h)
+
+# =============================================================================
+# RLE+Base64 Decoder, Anti-Aliased FreeType Font Engine, and Cairo Icon Blitter
+# =============================================================================
+
+def _ui_b64_val(c: word) -> word:
+    if c >= 65 and c <= 90: return c - 65
+    if c >= 97 and c <= 122: return c - 71
+    if c >= 48 and c <= 57: return c + 4
+    if c == 43: return 62
+    if c == 47: return 63
+    return -1
+
+def ui_decode_b64_rle(src: str, out_cap: word) -> ByteBuf:
+    # Fast direct-pointer Base64 + RLE decode (zero per-byte ByteBuf growth overhead)
+    raw_cap = (src.len * 3) // 4 + 16
+    raw_ptr = @alloc(raw_cap)
+    raw_len = 0
+    sp = src.ptr
+    slen = src.len
+    i = 0
+    while i + 3 < slen:
+        a = _ui_b64_val(@load8(sp + i))
+        b = _ui_b64_val(@load8(sp + i + 1))
+        c = _ui_b64_val(@load8(sp + i + 2))
+        d = _ui_b64_val(@load8(sp + i + 3))
+        if a >= 0 and b >= 0:
+            @store8(raw_ptr + raw_len, ((a << 2) | (b >> 4)) & 255)
+            raw_len += 1
+            if c >= 0:
+                @store8(raw_ptr + raw_len, (((b & 15) << 4) | (c >> 2)) & 255)
+                raw_len += 1
+                if d >= 0:
+                    @store8(raw_ptr + raw_len, (((c & 3) << 6) | d) & 255)
+                    raw_len += 1
+        i += 4
+    out = ByteBuf.with_cap(out_cap + 64)
+    dst = out.data
+    olen = 0
+    p = 0
+    while p < raw_len:
+        hdr = @load8(raw_ptr + p) & 255
+        p += 1
+        if (hdr & 0x80) != 0:
+            cnt = (hdr & 0x7f) + 3
+            val = @load8(raw_ptr + p) & 255 if p < raw_len else 0
+            p += 1
+            if olen + cnt <= out.cap:
+                k = 0
+                while k < cnt:
+                    @store8(dst + olen + k, val)
+                    k += 1
+                olen += cnt
+        else:
+            cnt = (hdr & 0x7f) + 1
+            if p + cnt <= raw_len and olen + cnt <= out.cap:
+                @memcpy(dst + olen, raw_ptr + p, cnt)
+                olen += cnt
+            p += cnt
+    out.len = olen
+    @release(raw_ptr, raw_cap)
+    return out
+
+struct UiFont:
+    blob: ByteBuf
+    count: word
+    px_size: word
+    ascender: word
+    descender: word
+    line_h: word
+    tbl_ptr: word
+    pix_ptr: word
+
+def _s16_at(p: word) -> word:
+    v = @load16(p) & 0xffff
+    return (v << 48) >> 48
+
+def _ui_cstr(s: str) -> word:
+    p = @alloc(s.len + 1)
+    if s.len > 0:
+        @memcpy(p, s.ptr, s.len)
+    @store8(p + s.len, 0)
+    return p
+
+def _ui_try_read_cache(path: str, expected_len: word) -> ByteBuf:
+    cp = _ui_cstr(path)
+    fd = linux_sys(SYS_OPENAT, -100, cp, 0, 0, 0, 0)
+    @release(cp, path.len + 1)
+    if fd < 0:
+        return 0 as ByteBuf
+    out = ByteBuf.with_cap(expected_len + 16)
+    got = 0
+    while got < expected_len:
+        n = linux_sys(SYS_READ, fd, out.data + got, expected_len - got, 0, 0, 0)
+        if n <= 0:
+            break
+        got += n
+    linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if got == expected_len:
+        out.len = got
+        return out
+    @free(out)
+    return 0 as ByteBuf
+
+def _ui_write_cache(path: str, blob: ByteBuf):
+    cp = _ui_cstr(path)
+    # O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577
+    fd = linux_sys(SYS_OPENAT, -100, cp, 577, 0o644, 0, 0)
+    @release(cp, path.len + 1)
+    if fd < 0:
+        return
+    off = 0
+    while off < blob.len:
+        w = linux_sys(SYS_WRITE, fd, blob.data + off, blob.len - off, 0, 0, 0)
+        if w <= 0:
+            break
+        off += w
+    linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+
+def _ui_font_from_blob(blob: ByteBuf) -> UiFont:
+    cnt = @load16(blob.data + 0) & 0xffff
+    px = @load16(blob.data + 2) & 0xffff
+    asc = _s16_at(blob.data + 4)
+    desc = _s16_at(blob.data + 6)
+    lh = @load16(blob.data + 8) & 0xffff
+    tbl_ptr = blob.data + 16
+    pix_ptr = tbl_ptr + cnt * 16
+    return UiFont(blob, cnt, px, asc, desc, lh, tbl_ptr, pix_ptr)
+
+def ui_try_load_font(cache_path: str, raw_len: word) -> UiFont:
+    blob = _ui_try_read_cache(cache_path, raw_len)
+    if (blob as word) == 0:
+        return 0 as UiFont
+    return _ui_font_from_blob(blob)
+
+def ui_load_font(b64: str, raw_len: word) -> UiFont:
+    blob = ui_decode_b64_rle(b64, raw_len)
+    return _ui_font_from_blob(blob)
+
+def ui_load_font_and_cache(cache_path: str, b64: str, raw_len: word) -> UiFont:
+    blob = ui_decode_b64_rle(b64, raw_len)
+    _ui_write_cache(cache_path, blob)
+    return _ui_font_from_blob(blob)
+
+struct UiIconSet:
+    blob: ByteBuf
+    count: word
+    tbl_ptr: word
+    pix_ptr: word
+
+def _ui_icons_from_blob(blob: ByteBuf) -> UiIconSet:
+    cnt = @load16(blob.data + 0) & 0xffff
+    tbl_ptr = blob.data + 4
+    pix_ptr = tbl_ptr + cnt * 8
+    return UiIconSet(blob, cnt, tbl_ptr, pix_ptr)
+
+def ui_try_load_icons(cache_path: str, raw_len: word) -> UiIconSet:
+    blob = _ui_try_read_cache(cache_path, raw_len)
+    if (blob as word) == 0:
+        return 0 as UiIconSet
+    return _ui_icons_from_blob(blob)
+
+def ui_load_icons(b64: str, raw_len: word) -> UiIconSet:
+    blob = ui_decode_b64_rle(b64, raw_len)
+    return _ui_icons_from_blob(blob)
+
+def ui_load_icons_and_cache(cache_path: str, b64: str, raw_len: word) -> UiIconSet:
+    blob = ui_decode_b64_rle(b64, raw_len)
+    _ui_write_cache(cache_path, blob)
+    return _ui_icons_from_blob(blob)
+
+# =============================================================================
+# Physical-Pixel Anti-Aliased 2D Primitives (all inputs in logical coordinates!)
+# =============================================================================
+
+@noalloc
+def _blend_px(dst_bgra: word, sr: word, sg: word, sb: word, sa: word) -> word:
+    if sa >= 255:
+        return 0xff000000 | (sr << 16) | (sg << 8) | sb
+    if sa <= 0:
+        return dst_bgra
+    dr = (dst_bgra >> 16) & 255
+    dg = (dst_bgra >> 8) & 255
+    db = dst_bgra & 255
+    ia = 255 - sa
+    vr = sr * sa + dr * ia + 128
+    vg = sg * sa + dg * ia + 128
+    vb = sb * sa + db * ia + 128
+    rr = (vr + (vr >> 8)) >> 8
+    gg = (vg + (vg >> 8)) >> 8
+    bb = (vb + (vb >> 8)) >> 8
+    return 0xff000000 | (rr << 16) | (gg << 8) | bb
+
+def x11_fill_rect_px(win: X11Win, x: word, y: word, w: word, h: word, rgb: word):
+    if w <= 0 or h <= 0 or win.fb == 0:
+        return
+    x0 = x if x >= 0 else 0
+    y0 = y if y >= 0 else 0
+    x1 = x + w
+    y1 = y + h
+    if x1 > win.pw: x1 = win.pw
+    if y1 > win.ph: y1 = win.ph
+    if x1 <= x0 or y1 <= y0:
+        return
+    px = (rgb & 0x00ffffff) | 0xff000000
+    px64 = px | (px << 32)
+    rw = x1 - x0
+    rbytes = rw * 4
+    first_row = win.fb + (y0 * win.pw + x0) * 4
+    p = first_row
+    rem = rw
+    while rem >= 8:
+        @store64(p + 0, px64)
+        @store64(p + 8, px64)
+        @store64(p + 16, px64)
+        @store64(p + 24, px64)
+        p += 32
+        rem -= 8
+    while rem >= 2:
+        @store64(p, px64)
+        p += 8
+        rem -= 2
+    if rem == 1:
+        @store32(p, px)
+    stride = win.pw * 4
+    cy = y0 + 1
+    dst = first_row + stride
+    while cy < y1:
+        @memcpy(dst, first_row, rbytes)
+        dst += stride
+        cy += 1
+
+def x11_fill_rect(win: X11Win, lx: word, ly: word, lw: word, lh: word, rgb: word):
+    s = win.scale
+    x11_fill_rect_px(win, lx * s, ly * s, lw * s, lh * s, rgb)
+
+def ui_fill_rect_alpha_px(win: X11Win, x: word, y: word, w: word, h: word, rgb: word, alpha: word):
+    if w <= 0 or h <= 0 or alpha <= 0 or win.fb == 0:
+        return
+    if alpha >= 255:
+        x11_fill_rect_px(win, x, y, w, h, rgb)
+        return
+    x0 = x if x >= 0 else 0
+    y0 = y if y >= 0 else 0
+    x1 = x + w
+    y1 = y + h
+    if x1 > win.pw: x1 = win.pw
+    if y1 > win.ph: y1 = win.ph
+    if x1 <= x0 or y1 <= y0:
+        return
+    sr = (rgb >> 16) & 255
+    sg = (rgb >> 8) & 255
+    sb = rgb & 255
+    cy = y0
+    while cy < y1:
+        row = win.fb + (cy * win.pw + x0) * 4
+        cx = x0
+        while cx < x1:
+            @store32(row, _blend_px(@load32(row), sr, sg, sb, alpha))
+            row += 4
+            cx += 1
+        cy += 1
+
+def ui_fill_rect_alpha(win: X11Win, lx: word, ly: word, lw: word, lh: word, rgb: word, alpha: word):
+    s = win.scale
+    ui_fill_rect_alpha_px(win, lx * s, ly * s, lw * s, lh * s, rgb, alpha)
+
+@noalloc
+def _isqrt(n: word) -> word:
+    if n <= 0:
+        return 0
+    x = n
+    y = (x + 1) >> 1
+    while y < x:
+        x = y
+        y = (x + n // x) >> 1
+    return x
+
+# Anti-aliased rounded rectangle fill in logical pixels (radius in logical px, 0..255 alpha)
+def ui_fill_rrect(win: X11Win, lx: word, ly: word, lw: word, lh: word, lrad: word, rgb: word, alpha: word):
+    if lw <= 0 or lh <= 0 or alpha <= 0 or win.fb == 0:
+        return
+    s = win.scale
+    x = lx * s; y = ly * s; w = lw * s; h = lh * s
+    r = lrad * s
+    if r * 2 > w: r = w // 2
+    if r * 2 > h: r = h // 2
+    if r <= 0:
+        ui_fill_rect_alpha_px(win, x, y, w, h, rgb, alpha)
+        return
+    # Fast interior strips + anti-aliased corner strips
+    ui_fill_rect_alpha_px(win, x, y + r, w, h - r * 2, rgb, alpha)
+    ui_fill_rect_alpha_px(win, x + r, y, w - r * 2, r, rgb, alpha)
+    ui_fill_rect_alpha_px(win, x + r, y + h - r, w - r * 2, r, rgb, alpha)
+    sr = (rgb >> 16) & 255
+    sg = (rgb >> 8) & 255
+    sb = rgb & 255
+    # Exact 8x fixed-point corner SDF for smooth AA corners
+    r8 = r * 8
+    dy = 0
+    while dy < r:
+        # Distance from corner circle center in 8x subpixels (pixel center = dy + 0.5)
+        cy8 = r8 - (dy * 8 + 4)
+        dx = 0
+        while dx < r:
+            cx8 = r8 - (dx * 8 + 4)
+            dist8 = _isqrt(cx8 * cx8 + cy8 * cy8)
+            cov = 255
+            if dist8 >= r8 + 4:
+                cov = 0
+            elif dist8 > r8 - 4:
+                cov = ((r8 + 4 - dist8) * 255) // 8
+            if cov > 0:
+                eff_a = (alpha * cov + 127) // 255
+                # Plot all 4 symmetric corners
+                px_tl = x + dx; py_tl = y + dy
+                px_tr = x + w - 1 - dx; py_bl = y + h - 1 - dy
+                if px_tl >= 0 and px_tl < win.pw and py_tl >= 0 and py_tl < win.ph:
+                    p = win.fb + (py_tl * win.pw + px_tl) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tr >= 0 and px_tr < win.pw and py_tl >= 0 and py_tl < win.ph:
+                    p = win.fb + (py_tl * win.pw + px_tr) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tl >= 0 and px_tl < win.pw and py_bl >= 0 and py_bl < win.ph:
+                    p = win.fb + (py_bl * win.pw + px_tl) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tr >= 0 and px_tr < win.pw and py_bl >= 0 and py_bl < win.ph:
+                    p = win.fb + (py_bl * win.pw + px_tr) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+            dx += 1
+        dy += 1
+
+# 1 logical pixel inset border on a rounded rectangle
+def ui_stroke_rrect(win: X11Win, lx: word, ly: word, lw: word, lh: word, lrad: word, rgb: word, alpha: word):
+    if lw <= 2 or lh <= 2 or alpha <= 0 or win.fb == 0:
+        return
+    s = win.scale
+    x = lx * s; y = ly * s; w = lw * s; h = lh * s
+    r = lrad * s
+    if r * 2 > w: r = w // 2
+    if r * 2 > h: r = h // 2
+    t = s  # 1 logical pixel stroke width
+    # Straight edges
+    ui_fill_rect_alpha_px(win, x + r, y, w - r * 2, t, rgb, alpha)
+    ui_fill_rect_alpha_px(win, x + r, y + h - t, w - r * 2, t, rgb, alpha)
+    ui_fill_rect_alpha_px(win, x, y + r, t, h - r * 2, rgb, alpha)
+    ui_fill_rect_alpha_px(win, x + w - t, y + r, t, h - r * 2, rgb, alpha)
+    if r <= 0:
+        return
+    sr = (rgb >> 16) & 255
+    sg = (rgb >> 8) & 255
+    sb = rgb & 255
+    r8 = r * 8
+    ri8 = (r - t) * 8
+    dy = 0
+    while dy < r:
+        cy8 = r8 - (dy * 8 + 4)
+        dx = 0
+        while dx < r:
+            cx8 = r8 - (dx * 8 + 4)
+            dist8 = _isqrt(cx8 * cx8 + cy8 * cy8)
+            c_out = 255 if dist8 <= r8 - 4 else (0 if dist8 >= r8 + 4 else ((r8 + 4 - dist8) * 255) // 8)
+            c_in = 255 if dist8 <= ri8 - 4 else (0 if dist8 >= ri8 + 4 else ((ri8 + 4 - dist8) * 255) // 8)
+            ring = c_out - c_in
+            if ring > 0:
+                eff_a = (alpha * ring + 127) // 255
+                px_tl = x + dx; py_tl = y + dy
+                px_tr = x + w - 1 - dx; py_bl = y + h - 1 - dy
+                if px_tl >= 0 and px_tl < win.pw and py_tl >= 0 and py_tl < win.ph:
+                    p = win.fb + (py_tl * win.pw + px_tl) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tr >= 0 and px_tr < win.pw and py_tl >= 0 and py_tl < win.ph:
+                    p = win.fb + (py_tl * win.pw + px_tr) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tl >= 0 and px_tl < win.pw and py_bl >= 0 and py_bl < win.ph:
+                    p = win.fb + (py_bl * win.pw + px_tl) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+                if px_tr >= 0 and px_tr < win.pw and py_bl >= 0 and py_bl < win.ph:
+                    p = win.fb + (py_bl * win.pw + px_tr) * 4
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, eff_a))
+            dx += 1
+        dy += 1
+
+# =============================================================================
+# UTF-8 Decoding & Anti-Aliased FreeType Glyph Blitting
+# =============================================================================
+
+def ui_utf8_next(ptr: word, len: word, pos_box: word) -> word:
+    i = @load64(pos_box)
+    if i >= len:
+        return 0
+    b0 = @load8(ptr + i) & 255
+    if b0 < 0x80:
+        @store64(pos_box, i + 1)
+        return b0
+    if (b0 & 0xe0) == 0xc0 and i + 1 < len:
+        b1 = @load8(ptr + i + 1) & 63
+        @store64(pos_box, i + 2)
+        return ((b0 & 31) << 6) | b1
+    if (b0 & 0xf0) == 0xe0 and i + 2 < len:
+        b1 = @load8(ptr + i + 1) & 63
+        b2 = @load8(ptr + i + 2) & 63
+        @store64(pos_box, i + 3)
+        return ((b0 & 15) << 12) | (b1 << 6) | b2
+    if (b0 & 0xf8) == 0xf0 and i + 3 < len:
+        b1 = @load8(ptr + i + 1) & 63
+        b2 = @load8(ptr + i + 2) & 63
+        b3 = @load8(ptr + i + 3) & 63
+        @store64(pos_box, i + 4)
+        return ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3
+    @store64(pos_box, i + 1)
+    return 0x25a1
+
+@noalloc
+def _font_find_glyph(font: UiFont, cp: word) -> word:
+    # O(1) direct fast path for sorted ASCII table (32..126)
+    if cp >= 32 and cp <= 126:
+        idx = cp - 32
+        if idx < font.count:
+            off0 = idx * 16
+            if (@load32(font.tbl_ptr + off0) & 0xffffffff) == cp:
+                return off0
+    lo = 0
+    hi = font.count - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        off = mid * 16
+        gcp = @load32(font.tbl_ptr + off) & 0xffffffff
+        if gcp == cp:
+            return off
+        if gcp < cp:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if cp != 0x25a1:
+        return _font_find_glyph(font, 0x25a1)
+    return 0
+
+def ui_measure_px(font: UiFont, text: str) -> word:
+    w = 0
+    pb = @alloc(8)
+    @store64(pb, 0)
+    while @load64(pb) < text.len:
+        cp = ui_utf8_next(text.ptr, text.len, pb)
+        off = _font_find_glyph(font, cp)
+        w += _s16_at(font.tbl_ptr + off + 4)
+    @release(pb, 8)
+    return w
+
+def ui_measure_logical(win: X11Win, font: UiFont, text: str) -> word:
+    return (ui_measure_px(font, text) + win.scale - 1) // win.scale
+
+# Blit a single glyph at physical (pen_x, baseline_y), blending coverage onto existing FB!
+def ui_blit_glyph_px(win: X11Win, font: UiFont, cp: word, pen_x: word, base_y: word, rgb: word, alpha: word, clip_x1: word) -> word:
+    off = _font_find_glyph(font, cp)
+    adv = _s16_at(font.tbl_ptr + off + 4)
+    left = _s16_at(font.tbl_ptr + off + 6)
+    top = _s16_at(font.tbl_ptr + off + 8)
+    gw = @load8(font.tbl_ptr + off + 10) & 255
+    gh = @load8(font.tbl_ptr + off + 11) & 255
+    poff = @load32(font.tbl_ptr + off + 12) & 0xffffffff
+    if gw <= 0 or gh <= 0 or alpha <= 0:
+        return adv
+    gx0 = pen_x + left
+    gy0 = base_y - top
+    max_x = clip_x1 if clip_x1 < win.pw else win.pw
+    r0 = 0 if gy0 >= 0 else (0 - gy0)
+    r1 = gh if gy0 + gh <= win.ph else (win.ph - gy0)
+    c0 = 0 if gx0 >= 0 else (0 - gx0)
+    c1 = gw if gx0 + gw <= max_x else (max_x - gx0)
+    if r0 >= r1 or c0 >= c1:
+        return adv
+    sr = (rgb >> 16) & 255
+    sg = (rgb >> 8) & 255
+    sb = rgb & 255
+    fg_solid = 0xff000000 | (rgb & 0x00ffffff)
+    opaque = alpha >= 255
+    src = font.pix_ptr + poff
+    stride = win.pw * 4
+    fb_base = win.fb + (gy0 + r0) * stride + (gx0 + c0) * 4
+    s_base = src + r0 * gw + c0
+    r = r0
+    while r < r1:
+        srow = s_base
+        p = fb_base
+        c = c0
+        while c < c1:
+            cov = @load8(srow) & 255
+            if cov != 0:
+                if opaque:
+                    if cov == 255:
+                        @store32(p, fg_solid)
+                    else:
+                        @store32(p, _blend_px(@load32(p), sr, sg, sb, cov))
+                else:
+                    ea_t = cov * alpha + 128
+                    ea = (ea_t + (ea_t >> 8)) >> 8
+                    @store32(p, _blend_px(@load32(p), sr, sg, sb, ea))
+            srow += 1
+            p += 4
+            c += 1
+        s_base += gw
+        fb_base += stride
+        r += 1
+    return adv
+
+# Draw proportional UTF-8 text at logical (lx, lbase_y) clipped to max logical width, with optional ellipsis
+def ui_draw_text(win: X11Win, font: UiFont, lx: word, lbase_y: word, text: str, max_lw: word, rgb: word, alpha: word, ellipsis: bool) -> word:
+    if text.len == 0 or max_lw <= 0:
+        return 0
+    s = win.scale
+    pen = lx * s
+    base_y = lbase_y * s
+    max_px = max_lw * s
+    clip_x1 = pen + max_px
+    full_px = ui_measure_px(font, text)
+    use_el = ellipsis and full_px > max_px
+    el_adv = 0
+    if use_el:
+        el_off = _font_find_glyph(font, 0x2026)
+        el_adv = _s16_at(font.tbl_ptr + el_off + 4)
+    lim_px = (max_px - el_adv) if use_el else max_px
+    used = 0
+    pb = @alloc(8)
+    @store64(pb, 0)
+    while @load64(pb) < text.len:
+        cp = ui_utf8_next(text.ptr, text.len, pb)
+        off = _font_find_glyph(font, cp)
+        adv = _s16_at(font.tbl_ptr + off + 4)
+        if used + adv > lim_px:
+            if use_el:
+                ui_blit_glyph_px(win, font, 0x2026, pen, base_y, rgb, alpha, clip_x1)
+                used += el_adv
+            break
+        ui_blit_glyph_px(win, font, cp, pen, base_y, rgb, alpha, clip_x1)
+        pen += adv
+        used += adv
+    @release(pb, 8)
+    return (used + s - 1) // s
+
+# Draw text preserving extension (middle-truncation for long filenames like subject_01_T1w.nii.gz)
+def ui_draw_text_middle(win: X11Win, font: UiFont, lx: word, lbase_y: word, text: str, max_lw: word, rgb: word, alpha: word):
+    s = win.scale
+    if ui_measure_px(font, text) <= max_lw * s:
+        ui_draw_text(win, font, lx, lbase_y, text, max_lw, rgb, alpha, False)
+        return
+    # Determine suffix to preserve (keep .nii.gz or last .ext up to 10 chars, minimum 6 chars)
+    suf_len = 7
+    if text.len > 7:
+        # Check for .nii.gz
+        if text.len >= 10 and @load8(text.ptr + text.len - 7) == '.' and @load8(text.ptr + text.len - 6) == 'n' and @load8(text.ptr + text.len - 3) == '.':
+            suf_len = 10
+        else:
+            # Find last dot within last 10 bytes
+            k = text.len - 1
+            lim = text.len - 10 if text.len > 10 else 1
+            while k >= lim:
+                if (@load8(text.ptr + k) & 255) == '.':
+                    suf_len = text.len - k + 3
+                    break
+                k -= 1
+    if suf_len >= text.len - 2:
+        ui_draw_text(win, font, lx, lbase_y, text, max_lw, rgb, alpha, True)
+        return
+    suf = from_ptr(text.ptr + text.len - suf_len, suf_len)
+    suf_px = ui_measure_px(font, suf)
+    el_off = _font_find_glyph(font, 0x2026)
+    el_px = _s16_at(font.tbl_ptr + el_off + 4)
+    avail_pre = max_lw * s - suf_px - el_px
+    if avail_pre <= 16 * s:
+        ui_draw_text(win, font, lx, lbase_y, text, max_lw, rgb, alpha, True)
+        return
+    pen = lx * s
+    base_y = lbase_y * s
+    clip_x1 = pen + max_lw * s
+    used = 0
+    pb = @alloc(8)
+    @store64(pb, 0)
+    pre_lim = text.len - suf_len
+    while @load64(pb) < pre_lim:
+        cp = ui_utf8_next(text.ptr, pre_lim, pb)
+        off = _font_find_glyph(font, cp)
+        adv = _s16_at(font.tbl_ptr + off + 4)
+        if used + adv > avail_pre:
+            break
+        ui_blit_glyph_px(win, font, cp, pen, base_y, rgb, alpha, clip_x1)
+        pen += adv
+        used += adv
+    pen += ui_blit_glyph_px(win, font, 0x2026, pen, base_y, rgb, alpha, clip_x1)
+    @store64(pb, 0)
+    while @load64(pb) < suf.len:
+        cp = ui_utf8_next(suf.ptr, suf.len, pb)
+        pen += ui_blit_glyph_px(win, font, cp, pen, base_y, rgb, alpha, clip_x1)
+    @release(pb, 8)
+
+# Draw Cairo-baked anti-aliased alpha or RGBA icon at logical (lx, ly)
+def ui_draw_icon(win: X11Win, icons: UiIconSet, icon_id: word, lx: word, ly: word, rgb: word, alpha: word):
+    if icon_id < 0 or icon_id >= icons.count or alpha <= 0 or win.fb == 0:
+        return
+    e = icons.tbl_ptr + icon_id * 8
+    kind = @load8(e + 0) & 255
+    sz = @load8(e + 1) & 255
+    off = @load32(e + 4) & 0xffffffff
+    gx0 = lx * win.scale
+    gy0 = ly * win.scale
+    src = icons.pix_ptr + off
+    if kind == 0:
+        sr = (rgb >> 16) & 255
+        sg = (rgb >> 8) & 255
+        sb = rgb & 255
+        r = 0
+        while r < sz:
+            py = gy0 + r
+            if py >= 0 and py < win.ph:
+                srow = src + r * sz
+                drow = win.fb + py * win.pw * 4
+                c = 0
+                while c < sz:
+                    px = gx0 + c
+                    if px >= 0 and px < win.pw:
+                        cov = @load8(srow + c) & 255
+                        if cov > 0:
+                            ea = cov if alpha >= 255 else ((cov * alpha + 127) // 255)
+                            p = drow + px * 4
+                            @store32(p, _blend_px(@load32(p), sr, sg, sb, ea))
+                    c += 1
+            r += 1
+    else:
+        r = 0
+        while r < sz:
+            py = gy0 + r
+            if py >= 0 and py < win.ph:
+                srow = src + r * sz * 4
+                drow = win.fb + py * win.pw * 4
+                c = 0
+                while c < sz:
+                    px = gx0 + c
+                    if px >= 0 and px < win.pw:
+                        sr = @load8(srow + c * 4 + 0) & 255
+                        sg = @load8(srow + c * 4 + 1) & 255
+                        sb = @load8(srow + c * 4 + 2) & 255
+                        sa = @load8(srow + c * 4 + 3) & 255
+                        if sa > 0:
+                            ea = sa if alpha >= 255 else ((sa * alpha + 127) // 255)
+                            p = drow + px * 4
+                            @store32(p, _blend_px(@load32(p), sr, sg, sb, ea))
+                    c += 1
+            r += 1
+
+# Translate X11 keycode (= Linux evdev + 8) + modifier bitmask (1=Shift, 4=Ctrl, 8=Alt)
+# into bytes to send to a PTY (writes into out_buf, returns byte count).
+def x11_key_to_pty(keycode: word, state: word, out_buf: word) -> word:
+    ev = keycode - 8
+    shift = (state & 1) != 0
+    ctrl = (state & 4) != 0
+    if ev == 28 or ev == 96:  # Enter
+        @store8(out_buf, 13); return 1
+    if ev == 14:              # Backspace
+        @store8(out_buf, 127); return 1
+    if ev == 15:              # Tab
+        @store8(out_buf, 9); return 1
+    if ev == 1:               # Esc
+        @store8(out_buf, 27); return 1
+    if ev == 57:              # Space
+        @store8(out_buf, 0 if ctrl else 32); return 1
+    if ev == 103: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'A'); return 3
+    if ev == 108: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'B'); return 3
+    if ev == 106: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'C'); return 3
+    if ev == 105: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'D'); return 3
+    if ev == 102: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'H'); return 3
+    if ev == 107: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, 'F'); return 3
+    if ev == 111: @store8(out_buf, 27); @store8(out_buf + 1, '['); @store8(out_buf + 2, '3'); @store8(out_buf + 3, '~'); return 4
+
+    lo = 0; hi = 0
+    if ev == 2: lo = '1'; hi = '!'
+    elif ev == 3: lo = '2'; hi = '@'
+    elif ev == 4: lo = '3'; hi = '#'
+    elif ev == 5: lo = '4'; hi = '$'
+    elif ev == 6: lo = '5'; hi = '%'
+    elif ev == 7: lo = '6'; hi = '^'
+    elif ev == 8: lo = '7'; hi = '&'
+    elif ev == 9: lo = '8'; hi = '*'
+    elif ev == 10: lo = '9'; hi = '('
+    elif ev == 11: lo = '0'; hi = ')'
+    elif ev == 12: lo = '-'; hi = '_'
+    elif ev == 13: lo = '='; hi = '+'
+    elif ev == 16: lo = 'q'; hi = 'Q'
+    elif ev == 17: lo = 'w'; hi = 'W'
+    elif ev == 18: lo = 'e'; hi = 'E'
+    elif ev == 19: lo = 'r'; hi = 'R'
+    elif ev == 20: lo = 't'; hi = 'T'
+    elif ev == 21: lo = 'y'; hi = 'Y'
+    elif ev == 22: lo = 'u'; hi = 'U'
+    elif ev == 23: lo = 'i'; hi = 'I'
+    elif ev == 24: lo = 'o'; hi = 'O'
+    elif ev == 25: lo = 'p'; hi = 'P'
+    elif ev == 26: lo = '['; hi = '{'
+    elif ev == 27: lo = ']'; hi = '}'
+    elif ev == 30: lo = 'a'; hi = 'A'
+    elif ev == 31: lo = 's'; hi = 'S'
+    elif ev == 32: lo = 'd'; hi = 'D'
+    elif ev == 33: lo = 'f'; hi = 'F'
+    elif ev == 34: lo = 'g'; hi = 'G'
+    elif ev == 35: lo = 'h'; hi = 'H'
+    elif ev == 36: lo = 'j'; hi = 'J'
+    elif ev == 37: lo = 'k'; hi = 'K'
+    elif ev == 38: lo = 'l'; hi = 'L'
+    elif ev == 39: lo = ';'; hi = ':'
+    elif ev == 40: lo = 39; hi = 34
+    elif ev == 41: lo = '`'; hi = '~'
+    elif ev == 43: lo = 92; hi = '|'
+    elif ev == 44: lo = 'z'; hi = 'Z'
+    elif ev == 45: lo = 'x'; hi = 'X'
+    elif ev == 46: lo = 'c'; hi = 'C'
+    elif ev == 47: lo = 'v'; hi = 'V'
+    elif ev == 48: lo = 'b'; hi = 'B'
+    elif ev == 49: lo = 'n'; hi = 'N'
+    elif ev == 50: lo = 'm'; hi = 'M'
+    elif ev == 51: lo = ','; hi = '<'
+    elif ev == 52: lo = '.'; hi = '>'
+    elif ev == 53: lo = '/'; hi = '?'
+    if lo == 0:
+        return 0
+    if ctrl and lo >= 'a' and lo <= 'z':
+        @store8(out_buf, lo - 'a' + 1)
+        return 1
+    if ctrl and lo == '[':
+        @store8(out_buf, 27); return 1
+    @store8(out_buf, hi if shift else lo)
+    return 1

@@ -31,6 +31,9 @@ export class ArchiveSource {
   readonly manifest?: IndexedArchive;
   private alternate?: string;
   private resolved?: string;
+  static urls(s: ArchiveSource): { resolved?: string; alternate?: string } {
+    return { resolved: s.resolved, alternate: s.alternate };
+  }
   constructor(build: string, mirror: Mirror) {
     const name = encodeURIComponent(build) + ".simg";
     if (mirror === "Indexed") {

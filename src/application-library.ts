@@ -1,4 +1,6 @@
 import type { ApplicationBuild, ApplicationCatalog } from "./applications.ts";
+import { activeArch, isLinuxEmu } from "./engine.ts";
+import { setupLinuxEmuApplicationLibrary } from "./linuxemu/apps-menu.ts";
 import { arm64Build } from "./cvmfs/filesystem.ts";
 import { hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
 import { archiveHost, type Mirror } from "./archives/mirrors.ts";
@@ -24,7 +26,7 @@ export function architectureOf(build: ApplicationBuild): Architecture {
   if (declared === "arm64" || declared === "x86_64") return declared;
   return arm64Build.test(build.id) ? "arm64" : "x86_64";
 }
-const runsHere = (build: ApplicationBuild) => architectureOf(build) === "arm64";
+const runsHere = (build: ApplicationBuild) => architectureOf(build) === activeArch();
 
 export function formatBuildDate(date: string): string {
   const match = /^(\d{4})(\d{2})(\d{2})$/.exec(date);
@@ -64,6 +66,7 @@ function describe(status: DownloadStatus): string {
 
 /** Applications dialog, top-bar entry point and non-modal container notices. */
 export function setupApplicationLibrary(downloads: ContainerDownloads, openCache: () => void) {
+  if (isLinuxEmu()) return setupLinuxEmuApplicationLibrary(downloads, openCache);
   const $ = <T extends HTMLElement>(id: string) => document.querySelector<T>("#" + id)!;
   const opener = $<HTMLButtonElement>("apps-open");
   const dialog = $<HTMLDialogElement>("apps");
@@ -122,25 +125,31 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       if (filter.value === "foreign") return !runsHere(app.builds[0]);
       return true;
     });
+    const foreignArch = activeArch() === "x86_64" ? "arm64" : "x86_64";
+    const nativeArch = activeArch();
+    const nativeOpt = filter.querySelector<HTMLOptionElement>('option[value="native"]');
+    if (nativeOpt) nativeOpt.textContent = `Runs here (${nativeArch})`;
+    const foreignOpt = filter.querySelector<HTMLOptionElement>('option[value="foreign"]');
+    if (foreignOpt) foreignOpt.textContent = `${foreignArch} only`;
     const foreignOnly = applications.filter(app => !runsHere(app.builds[0])).length;
     count.textContent = terms.length || filter.value
       ? `${number.format(matches.length)} of ${number.format(applications.length)} applications`
       : `${number.format(applications.length)} applications · ${number.format(builds.size)} builds`
-        + (foreignOnly ? ` · ${number.format(foreignOnly)} x86_64 only` : "");
+        + (foreignOnly ? ` · ${number.format(foreignOnly)} ${foreignArch} only` : "");
     if (!matches.length) count.textContent = applications.length ? "No applications match your search." : "No applications are published for this machine.";
     list.replaceChildren(...matches.map(app => {
       const latest = app.builds[0];
       const native = runsHere(latest);
       const mixed = native && !runsHere(app.builds.at(-1)!);
       const tags = element("span", { className: "app-arches" },
-        native ? architectureTag("arm64", "arm64") : architectureTag("x86_64 only", "x86_64"));
-      if (mixed) tags.append(" ", architectureTag("+ x86_64", "x86_64"));
+        native ? architectureTag(nativeArch, "arm64") : architectureTag(`${foreignArch} only`, "x86_64"));
+      if (mixed) tags.append(" ", architectureTag(`+ ${foreignArch}`, "x86_64"));
       const button = element("button", { type: "button", className: "app-item" },
         element("span", { className: "app-name" }, app.name),
         element("small", {}, `${latest.version} · ${formatBuildDate(latest.date)}${app.builds.length > 1 ? ` · ${app.builds.length} builds` : ""}`),
         tags);
       button.dataset.app = app.name;
-      button.dataset.arch = native ? (mixed ? "mixed" : "arm64") : "x86_64";
+      button.dataset.arch = native ? (mixed ? "mixed" : "native") : "x86_64";
       if (app === selected) button.setAttribute("aria-current", "true");
       button.addEventListener("click", () => {
         select(app, native, filter.value === "saved" ? app.builds.find(build => downloads.status(build.id).saved)?.id : undefined);
@@ -157,9 +166,11 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       else item.removeAttribute("aria-current");
     }
     $("apps-name").textContent = app.name;
+    const nativeArch = activeArch();
+    const foreignArch: Architecture = nativeArch === "x86_64" ? "arm64" : "x86_64";
     const option = (build: ApplicationBuild, latest: boolean) => {
       const arch = architectureOf(build);
-      const item = new Option(`${build.version} · ${formatBuildDate(build.date)} · ${arch === "arm64" ? "arm64" : "x86_64, not in browser"}${latest ? " (latest)" : ""}`, build.id);
+      const item = new Option(`${build.version} · ${formatBuildDate(build.date)} · ${runsHere(build) ? arch : `${arch}, not in this engine`}${latest ? " (latest)" : ""}`, build.id);
       item.dataset.arch = arch;
       return item;
     };
@@ -171,7 +182,10 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         node.append(...list.map((build, index) => option(build, index === 0)));
         return node;
       };
-      buildSelect.replaceChildren(group("arm64 · opens here", native), group("x86_64 · Neurodesk Play or local install", foreign));
+      buildSelect.replaceChildren(
+        group(`${nativeArch} · opens here`, native),
+        group(`${foreignArch} · ${foreignArch === "x86_64" ? "switch to linuxemu or Neurodesk Play" : "switch to ARM64 (unkernel)"}`, foreign),
+      );
     } else buildSelect.replaceChildren(...app.builds.map((build, index) => option(build, index === 0)));
     if (buildId) buildSelect.value = buildId;
     buildSelect.disabled = app.builds.length < 2;
@@ -188,17 +202,31 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     if (!build) return;
     $("apps-build-id").textContent = build.id;
     const arch = architectureOf(build);
+    const isNative = runsHere(build);
+    const nativeArch = activeArch();
     const archTag = $("apps-build-arch");
-    archTag.dataset.arch = arch;
-    archTag.textContent = arch === "arm64" ? "arm64 · opens here" : "x86_64 · not available here";
-    detail.dataset.arch = arch;
-    nativePanel.hidden = arch !== "arm64";
-    foreignPanel.hidden = arch === "arm64";
-    if (arch !== "arm64") {
+    archTag.dataset.arch = isNative ? "arm64" : "x86_64";
+    archTag.textContent = isNative ? `${arch} · opens here` : `${arch} · not available in ${nativeArch} engine`;
+    detail.dataset.arch = isNative ? "arm64" : "x86_64";
+    nativePanel.hidden = !isNative;
+    foreignPanel.hidden = isNative;
+    const shellHint = document.querySelector<HTMLElement>(".apps-open-row .muted");
+    if (shellHint) {
+      shellHint.textContent = nativeArch === "x86_64"
+        ? "x86_64 container shell in linuxemu"
+        : "Apptainer shell in LXTerminal";
+    }
+    if (!isNative) {
+      const msg = foreignPanel.querySelector<HTMLParagraphElement>("p");
+      if (msg) {
+        msg.innerHTML = nativeArch === "x86_64"
+          ? `<strong>arm64 build.</strong> Switch Runtime Engine to ARM64 (unkernel) in the Neurodesk menu to run this build.`
+          : `<strong>x86_64 build.</strong> Switch Runtime Engine to x86_64 WebGPU (linuxemu) in the Neurodesk menu, or use Neurodesk Play / a local installation.`;
+      }
       // Never look up commands, archive sources or launchers for a build this VM cannot run.
       const alternative = selected?.builds.find(runsHere);
       foreignNative.hidden = !alternative;
-      if (alternative) { foreignNative.textContent = `Use arm64 build ${alternative.version}`; foreignNative.dataset.build = alternative.id; }
+      if (alternative) { foreignNative.textContent = `Use ${nativeArch} build ${alternative.version}`; foreignNative.dataset.build = alternative.id; }
       return;
     }
     shell.disabled = launching.has(build.id);
@@ -320,10 +348,18 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   // ---- x86_64 builds -------------------------------------------------------
 
   function showUnavailable(build: ApplicationBuild, trigger: HTMLElement | null) {
-    $("apps-x86-build").textContent = `${buildLabel(build)} · ${formatBuildDate(build.date)} · x86_64 · ${build.id}`;
+    const arch = architectureOf(build);
+    const nativeArch = activeArch();
+    const x86Badge = x86.querySelector<HTMLElement>(".arch");
+    if (x86Badge) { x86Badge.textContent = arch; x86Badge.dataset.arch = "x86_64"; }
+    $("apps-x86-heading").textContent = `Requires ${arch} runtime engine`;
+    $("apps-x86-build").textContent = `${buildLabel(build)} · ${formatBuildDate(build.date)} · ${arch} · ${build.id}`;
+    $("apps-x86-message").textContent = nativeArch === "x86_64"
+      ? "This is an arm64 build. Switch Runtime Engine to ARM64 (unkernel) in the Neurodesk menu to run it."
+      : "This is an x86_64 build. Switch Runtime Engine to x86_64 WebGPU (linuxemu) in the Neurodesk menu to run it in the browser, or use Neurodesk Play / a local installation.";
     const alternative = applications.find(app => app.name === build.name)?.builds.find(runsHere);
     x86Native.hidden = !alternative;
-    if (alternative) { x86Native.textContent = `Use arm64 build ${alternative.version}`; x86Native.dataset.build = alternative.id; }
+    if (alternative) { x86Native.textContent = `Use ${nativeArch} build ${alternative.version}`; x86Native.dataset.build = alternative.id; }
     x86Return = () => {
       if (trigger?.isConnected && trigger.checkVisibility()) trigger.focus();
       else $("apps-name").focus();

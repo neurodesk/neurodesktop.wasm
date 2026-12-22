@@ -1,6 +1,8 @@
 import type { SqlJsStatic } from "sql.js";
 import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
+import { isLinuxEmu } from "../engine.ts";
+import type { KernelHandle as LinuxEmuHandle } from "../linuxemu/types.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
 import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
 
@@ -36,6 +38,7 @@ export interface Build {
 
 // Current builds are tool_arm64_version_date; older ones tool_version_arm64_date.
 const BUILD = /^([A-Za-z0-9][A-Za-z0-9_.+-]*)_(?:arm64_([A-Za-z0-9.+-]+)|([A-Za-z0-9.+-]+)_arm64)_(\d{8})$/;
+const X86_BUILD = /^([A-Za-z0-9][A-Za-z0-9_.+-]*)_([A-Za-z0-9.+-]+)_(\d{8})$/;
 
 /** The arm64 builds among CVMFS container names, by tool, newest first. */
 export function arm64Builds(names: string[]): Map<string, Build[]> {
@@ -46,6 +49,22 @@ export function arm64Builds(names: string[]): Map<string, Build[]> {
     const [, tool, version, legacyVersion, date] = match;
     const builds = tools.get(tool) ?? [];
     builds.push({ id, tool, version: version ?? legacyVersion, date: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}` });
+    tools.set(tool, builds);
+  }
+  for (const builds of tools.values()) builds.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  return new Map([...tools].sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" })));
+}
+
+/** The x86_64 builds among CVMFS container names (used when linuxemu is active), by tool, newest first. */
+export function x86_64Builds(names: string[]): Map<string, Build[]> {
+  const tools = new Map<string, Build[]>();
+  for (const id of names) {
+    if (BUILD.test(id)) continue;
+    const match = X86_BUILD.exec(id);
+    if (!match) continue;
+    const [, tool, version, date] = match;
+    const builds = tools.get(tool) ?? [];
+    builds.push({ id, tool, version, date: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}` });
     tools.set(tool, builds);
   }
   for (const builds of tools.values()) builds.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
@@ -97,9 +116,14 @@ export class ContainerRuntime {
     const cvmfs = cvmfsRes.value;
     try {
       await vm.mount(mountPath, cvmfs, { readOnly: true, timeout: 60_000 });
-      // Folders mounted under the workspace later reach every container's /data.
-      const shared = await vm.exec("mount", ["--make-rshared", WORK]);
-      if (shared.exitCode !== 0) throw new Error(`Could not share the workspace: ${shared.stderr}`);
+      if (isLinuxEmu()) {
+        // linuxemu mounts workspace directly at /data as well as /work
+        await vm.mount("/data", options.workspace, { timeout: 60_000 });
+      } else {
+        // Folders mounted under the workspace later reach every container's /data.
+        const shared = await vm.exec("mount", ["--make-rshared", WORK]);
+        if (shared.exitCode !== 0) throw new Error(`Could not share the workspace: ${shared.stderr}`);
+      }
     } catch (error) {
       cvmfs.close();
       await vm.stop();
@@ -108,9 +132,10 @@ export class ContainerRuntime {
     return new ContainerRuntime(vm, cvmfs, options.workspace);
   }
 
-  /** Every arm64 build on the mounted revision, by tool, newest first. */
+  /** Every native build (x86_64 for linuxemu, arm64 for unkernel) on the mounted revision, by tool, newest first. */
   async tools(): Promise<Map<string, Build[]>> {
-    return arm64Builds((await this.cvmfs.readdir("/containers")).map((entry) => entry.name));
+    const names = (await this.cvmfs.readdir("/containers")).map((entry) => entry.name);
+    return isLinuxEmu() ? x86_64Builds(names) : arm64Builds(names);
   }
 
   /** The command-line programs a build publishes (its commands.txt). */
@@ -151,6 +176,7 @@ export class ContainerRuntime {
       root = (async () => {
         if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(build)) throw new Error(`Invalid container build: ${build}`);
         const image = `${mountPath}/containers/${build}/${build}.simg`;
+        if (isLinuxEmu()) return image;
         const path = `/run/containers/${build}`;
         const hostGzip = build === niimathBuild && await installNiimathGzip(this.vm, "chroot");
         // A memory layer over the read-only image, like `apptainer --writable-tmpfs`,
@@ -217,8 +243,12 @@ export class ContainerRuntime {
     const root = await this.root(build);
     const before = snapshot(this.workspace);
     const started = performance.now();
-    const result = await this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
-      'cd /data && exec "$@"', "sh", ...argv], { signal, env: { HOME: "/data" } });
+    const result = isLinuxEmu()
+      ? await (this.vm as unknown as LinuxEmuHandle).exec("/.singularity.d/actions/exec", ["/bin/sh", "-c", 'cd /data && exec "$@"', "sh", ...argv], {
+        signal, env: { HOME: "/data" }, containerRoot: root,
+      })
+      : await this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
+        'cd /data && exec "$@"', "sh", ...argv], { signal, env: { HOME: "/data" } });
     const changed = [...snapshot(this.workspace)].filter(([path, stamp]) => before.get(path) !== stamp).map(([path]) => path);
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed,
       milliseconds: performance.now() - started };
@@ -231,6 +261,8 @@ export class ContainerRuntime {
 
   /** TCP ports with a listening server in the guest (containers share its network). */
   async listeningPorts(): Promise<number[]> {
+    const le = this.vm as unknown as LinuxEmuHandle;
+    if (isLinuxEmu() && le.listPorts) return le.listPorts();
     const result = await this.vm.exec("cat", ["/proc/net/tcp", "/proc/net/tcp6"]);
     const ports = new Set<number>();
     for (const line of result.stdout.split("\n")) {
@@ -244,6 +276,11 @@ export class ContainerRuntime {
   /** A program in the container on pipes, for long-lived helpers such as a notebook kernel. */
   async process(build: string, argv: string[]): Promise<Subprocess> {
     const root = await this.root(build);
+    if (isLinuxEmu()) {
+      return (await (this.vm as unknown as LinuxEmuHandle).spawn("/.singularity.d/actions/exec", argv, {
+        pty: false, env: { HOME: "/data" }, containerRoot: root,
+      })) as unknown as Subprocess;
+    }
     return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", ...argv], { pty: false, env: { HOME: "/data" } });
   }
 
@@ -254,6 +291,13 @@ export class ContainerRuntime {
   async shell(build: string, cols: number, rows: number, setup = ""): Promise<Pty> {
     const root = await this.root(build);
     const tool = build.split("_")[0];
+    if (isLinuxEmu()) {
+      return (await (this.vm as unknown as LinuxEmuHandle).spawn("/.singularity.d/actions/exec", [
+        "/bin/sh", "-c",
+        'cd /data; eval "$2"; export PS1="$1"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi',
+        "sh", `\\[\\e[36m\\]${tool}\\[\\e[0m\\]:\\w\\$ `, setup,
+      ], { cols, rows, env: { HOME: "/data" }, containerRoot: root })) as unknown as Pty;
+    }
     return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
       // The image's environment scripts set their own PS1, so set ours after them.
       'cd /data; eval "$2"; export PS1="$1"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi',

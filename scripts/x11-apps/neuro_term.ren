@@ -1,0 +1,571 @@
+# Native Pure-Ren Linux/x86_64 X11 Terminal (`neuro-term`) for Neurodesktop Web.
+#
+# Ghostty-inspired modern dark charcoal workstation terminal:
+#   - Default 828x522 logical client (1656x1044 physical @ 2x DPR), 88x26 grid
+#   - 18px L/R padding, 14px T/B padding, 9x19 logical cell
+#   - Native 1x & 2x JetBrains Mono 14px Regular (400) & SemiBold (600)
+#   - Real /dev/ptmx + /dev/pts/N PTY with fork/setsid/TIOCSCTTY/TIOCSWINSZ
+#   - Steady 2x16px olive bar cursor (unfocused outline), sleek rounded overlay scrollbar
+
+from @std/buf import ByteBuf
+from @std/bytes import alloc_bytes
+from @std/os import args as proc_args
+from @std/str import concat as str_concat, int_to_str, to_bytes
+from term_fonts import (
+    TERM_FONT_REG1_RAW_LEN, TERM_FONT_REG2_RAW_LEN, TERM_FONT_SEMI1_RAW_LEN,
+    TERM_FONT_SEMI2_RAW_LEN, term_font_reg1_b64, term_font_reg2_b64, term_font_semi1_b64,
+    term_font_semi2_b64
+)
+from x11_ui import (
+    SYS_CHDIR, SYS_CLOSE, SYS_DUP2, SYS_EXECVE, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_IOCTL,
+    SYS_KILL, SYS_OPENAT, SYS_POLL, SYS_READ, SYS_SETSID, SYS_WAIT4, SYS_WRITE, UiFont, X11Event,
+    X11Win, XEV_BTN_DOWN, XEV_BTN_UP, XEV_CLOSE, XEV_CONFIGURE, XEV_EXPOSE, XEV_FOCUS_IN,
+    XEV_FOCUS_OUT, XEV_KEY_DOWN, XEV_MOTION, linux_sys, ui_blit_glyph_px, ui_fill_rect_alpha,
+    ui_fill_rrect, ui_load_font, ui_load_font_and_cache, ui_stroke_rrect, ui_try_load_font,
+    x11_close, x11_fill_rect, x11_fill_rect_px, x11_key_to_pty, x11_open, x11_pop_event,
+    x11_present_all, x11_present_rows, x11_pump_rx, x11_resize_fb, x11_set_title
+)
+from xterm import (
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_REVERSE, ATTR_STRIKE, ATTR_UNDERLINE, TERM_CURSOR_RGB,
+    TERM_DEFAULT_BG, TERM_DEFAULT_FG, XtermState, xterm_feed, xterm_new, xterm_output_ptr,
+    xterm_resize, xterm_take_replies, xterm_title, xterm_view_row
+)
+
+const CELL_W = 9
+const CELL_H = 19
+const PAD_X = 18
+const PAD_Y = 14
+const BASE_OFF = 14       # logical baseline offset from cell top
+const DEFAULT_W = 828     # 18*2 + 88*9
+const DEFAULT_H = 522     # 14*2 + 26*19
+
+const TIOCSPTLCK = 0x40045431
+const TIOCGPTN = 0x80045430
+const TIOCSCTTY = 0x540e
+const TIOCSWINSZ = 0x5414
+
+def _cstr(s: str) -> word:
+    p = @alloc(s.len + 1)
+    if s.len > 0:
+        @memcpy(p, s.ptr, s.len)
+    @store8(p + s.len, 0)
+    return p
+
+def _set_winsz(fd: word, cols: word, rows: word):
+    ws = @alloc(8)
+    @store16(ws + 0, rows & 0xffff)
+    @store16(ws + 2, cols & 0xffff)
+    @store16(ws + 4, (cols * CELL_W) & 0xffff)
+    @store16(ws + 6, (rows * CELL_H) & 0xffff)
+    linux_sys(SYS_IOCTL, fd, TIOCSWINSZ, ws, 0, 0, 0)
+    @release(ws, 8)
+
+def _open_pty_master(cols: word, rows: word, out_pts_num: word) -> word:
+    ptmx = _cstr("/dev/ptmx")
+    mfd = linux_sys(SYS_OPENAT, -100, ptmx, 2 | 256, 0, 0, 0)
+    @free(ptmx)
+    if mfd < 0:
+        return -1
+    lck = @alloc(4); @store32(lck, 0)
+    linux_sys(SYS_IOCTL, mfd, TIOCSPTLCK, lck, 0, 0, 0)
+    @release(lck, 4)
+    ptn = @alloc(4); @store32(ptn, 0)
+    rc = linux_sys(SYS_IOCTL, mfd, TIOCGPTN, ptn, 0, 0, 0)
+    num = @load32(ptn) & 0xffffffff
+    @release(ptn, 4)
+    if rc < 0:
+        linux_sys(SYS_CLOSE, mfd, 0, 0, 0, 0, 0)
+        return -1
+    @store64(out_pts_num, num)
+    _set_winsz(mfd, cols, rows)
+    linux_sys(SYS_FCNTL, mfd, 4, 2048, 0, 0, 0)
+    return mfd
+
+def _spawn_shell_on_pty(pts_num: word, start_dir: str, cmd_path: str, cmd_args_ptr: word, cmd_argc: word) -> word:
+    pid = linux_sys(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if pid != 0:
+        return pid
+    linux_sys(SYS_SETSID, 0, 0, 0, 0, 0, 0)
+    sname = str_concat("/dev/pts/", int_to_str(pts_num))
+    sp = _cstr(sname)
+    sfd = linux_sys(SYS_OPENAT, -100, sp, 2, 0, 0, 0)
+    @free(sp)
+    if sfd < 0:
+        linux_sys(SYS_EXIT, 126, 0, 0, 0, 0, 0)
+    linux_sys(SYS_IOCTL, sfd, TIOCSCTTY, 0, 0, 0, 0)
+    linux_sys(SYS_DUP2, sfd, 0, 0, 0, 0, 0)
+    linux_sys(SYS_DUP2, sfd, 1, 0, 0, 0, 0)
+    linux_sys(SYS_DUP2, sfd, 2, 0, 0, 0, 0)
+    if sfd > 2:
+        linux_sys(SYS_CLOSE, sfd, 0, 0, 0, 0, 0)
+    if start_dir.len > 0:
+        dp = _cstr(start_dir)
+        linux_sys(SYS_CHDIR, dp, 0, 0, 0, 0, 0)
+        @free(dp)
+
+    # Interactive prompt: green host, blue actual CWD, foreground $
+    env_arr = @alloc(12 * 8)
+    @store64(env_arr + 0, _cstr("TERM=xterm-256color"))
+    @store64(env_arr + 8, _cstr("HOME=/home/user"))
+    @store64(env_arr + 16, _cstr("USER=user"))
+    @store64(env_arr + 24, _cstr("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"))
+    @store64(env_arr + 32, _cstr("DISPLAY=:0"))
+    @store64(env_arr + 40, _cstr("COLORTERM=truecolor"))
+    @store64(env_arr + 48, _cstr("PS1=\\[\\e[32m\\]neurodesk\\[\\e[0m\\] \\[\\e[34m\\]$PWD\\[\\e[0m\\] $ "))
+    @store64(env_arr + 56, _cstr("LANG=C.UTF-8"))
+    @store64(env_arr + 64, _cstr("ENV=/run/modules/init.sh"))
+    @store64(env_arr + 72, 0)
+
+    if cmd_path.len > 0:
+        argv = @alloc((cmd_argc + 2) * 8)
+        ep = _cstr(cmd_path)
+        @store64(argv + 0, ep)
+        i = 0
+        while i < cmd_argc:
+            @store64(argv + (i + 1) * 8, @load64(cmd_args_ptr + i * 8))
+            i += 1
+        @store64(argv + (cmd_argc + 1) * 8, 0)
+        linux_sys(SYS_EXECVE, ep, argv, env_arr, 0, 0, 0)
+        linux_sys(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+
+    # Default shell: prefer /bin/bash --norc -i, fallback to /bin/sh -i
+    bash_p = _cstr("/bin/bash")
+    bargv = @alloc(4 * 8)
+    @store64(bargv + 0, bash_p)
+    @store64(bargv + 8, _cstr("--norc"))
+    @store64(bargv + 16, _cstr("-i"))
+    @store64(bargv + 24, 0)
+    linux_sys(SYS_EXECVE, bash_p, bargv, env_arr, 0, 0, 0)
+
+    sh_p = _cstr("/bin/sh")
+    sargv = @alloc(3 * 8)
+    @store64(sargv + 0, sh_p)
+    @store64(sargv + 8, _cstr("-i"))
+    @store64(sargv + 16, 0)
+    linux_sys(SYS_EXECVE, sh_p, sargv, env_arr, 0, 0, 0)
+    linux_sys(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+    return -1
+
+@noalloc
+def _blend_dim(fg: word, bg: word) -> word:
+    # Blend dim text 55% toward cell background rather than halving RGB
+    fr = (fg >> 16) & 255; fgg = (fg >> 8) & 255; fb = fg & 255
+    br = (bg >> 16) & 255; bgg = (bg >> 8) & 255; bb = bg & 255
+    rr = (fr * 55 + br * 45) // 100
+    gg = (fgg * 55 + bgg * 45) // 100
+    bb2 = (fb * 55 + bb * 45) // 100
+    return (rr << 16) | (gg << 8) | bb2
+
+# Shared scrollbar geometry: fills out_geom[0]=thumb_y, [1]=thumb_h, [2]=max_travel.
+def _sb_geom(win: X11Win, t: XtermState, scroll_off: word, out_geom: word) -> bool:
+    if t.sb_count <= 0:
+        return False
+    track_h = win.h - 16
+    if track_h < 32:
+        return False
+    total_lines = t.sb_count + t.rows
+    thumb_h = (t.rows * track_h) // total_lines
+    if thumb_h < 28:
+        thumb_h = 28
+    if thumb_h > track_h:
+        thumb_h = track_h
+    max_travel = track_h - thumb_h
+    top_pos = t.sb_count - scroll_off
+    if top_pos < 0: top_pos = 0
+    if top_pos > t.sb_count: top_pos = t.sb_count
+    thumb_y = 8 + ((top_pos * max_travel) // t.sb_count if t.sb_count > 0 else 0)
+    @store64(out_geom + 0, thumb_y)
+    @store64(out_geom + 8, thumb_h)
+    @store64(out_geom + 16, max_travel)
+    return True
+
+def _sb_scroll_from_y(win: X11Win, t: XtermState, y_top: word, thumb_h: word, max_travel: word) -> word:
+    if t.sb_count <= 0 or max_travel <= 0:
+        return 0
+    rel = y_top - 8
+    if rel < 0: rel = 0
+    if rel > max_travel: rel = max_travel
+    top_pos = (rel * t.sb_count + max_travel // 2) // max_travel
+    off = t.sb_count - top_pos
+    if off < 0: off = 0
+    if off > t.sb_count: off = t.sb_count
+    return off
+
+def _render_scrollbar(win: X11Win, t: XtermState, scroll_off: word, sb_hover: bool, sb_drag: bool, sb_vis_ticks: word, geom: word):
+    # Clear the 14px right margin strip (inside PAD_X=18, never overlaps text glyphs)
+    x11_fill_rect(win, win.w - 14, 0, 14, win.h, TERM_DEFAULT_BG)
+    if not _sb_geom(win, t, scroll_off, geom):
+        return
+    thumb_y = @load64(geom + 0)
+    thumb_h = @load64(geom + 8)
+    bw = 7 if sb_drag else (6 if sb_hover else 4)
+    bx = win.w - 4 - bw
+    alpha = 0x90 if sb_drag else (0x62 if sb_hover else (0x46 if (scroll_off > 0 or sb_vis_ticks > 0) else 0x2c))
+    ui_fill_rrect(win, bx, thumb_y, bw, thumb_h, bw // 2, 0xffffff, alpha)
+
+def _render_term(
+    win: X11Win, t: XtermState, f_reg: UiFont, f_semi: UiFont,
+    scroll_off: word, prev_scroll_off: word, full: bool, sb_only: bool,
+    prev_cur_y: word, prev_sb_pushed: word,
+    sb_hover: bool, sb_drag: bool, sb_vis_ticks: word, geom: word
+):
+    s = win.scale
+    cw_px = CELL_W * s
+    ch_px = CELL_H * s
+    px0 = PAD_X * s
+    py0 = PAD_Y * s
+    base_px = BASE_OFF * s
+    stride = win.pw * 4
+
+    if sb_only and not full:
+        _render_scrollbar(win, t, scroll_off, sb_hover, sb_drag, sb_vis_ticks, geom)
+        x11_present_all(win)
+        return
+
+    shifted = False
+    if full:
+        x11_fill_rect(win, 0, 0, win.w, win.h, TERM_DEFAULT_BG)
+    elif not t.in_alt_screen and t.scroll_top == 0 and t.scroll_bot == t.rows - 1:
+        # Fast pixel-blit scroll path: shift already-rendered framebuffer rows via native
+        # memory.copy (@memcpy) and rasterize ONLY the newly exposed rows!
+        # Positive `up_lines` shifts content UP (new lines at bottom); negative shifts DOWN (scrolling into history).
+        up_lines = (t.sb_pushed - prev_sb_pushed) - (scroll_off - prev_scroll_off)
+        if up_lines != 0 and up_lines > (0 - t.rows) and up_lines < t.rows:
+            # Clear right-margin scrollbar before shifting so old thumb doesn't smear vertically
+            x11_fill_rect(win, win.w - 14, 0, 14, win.h, TERM_DEFAULT_BG)
+            if up_lines > 0:
+                keep = t.rows - up_lines
+                @memcpy(win.fb + py0 * stride, win.fb + (py0 + up_lines * ch_px) * stride, keep * ch_px * stride)
+                r = 0
+                while r < keep:
+                    @store8(t.dirty_rows + r, 0)
+                    r += 1
+                # Erase old cursor from its shifted position
+                if prev_scroll_off == 0 and prev_cur_y >= up_lines and prev_cur_y < t.rows:
+                    @store8(t.dirty_rows + (prev_cur_y - up_lines), 1)
+                r = keep
+                while r < t.rows:
+                    @store8(t.dirty_rows + r, 1)
+                    r += 1
+            else:
+                down_lines = 0 - up_lines
+                keep = t.rows - down_lines
+                # Copy bottom-to-top row bands so overlapping shift-down never clobbers source
+                r = keep - 1
+                while r >= 0:
+                    @memcpy(win.fb + (py0 + (r + down_lines) * ch_px) * stride, win.fb + (py0 + r * ch_px) * stride, ch_px * stride)
+                    @store8(t.dirty_rows + (r + down_lines), 0)
+                    r -= 1
+                if prev_scroll_off == 0 and prev_cur_y >= 0 and prev_cur_y < keep:
+                    @store8(t.dirty_rows + (prev_cur_y + down_lines), 1)
+                r = 0
+                while r < down_lines:
+                    @store8(t.dirty_rows + r, 1)
+                    r += 1
+            shifted = True
+        elif scroll_off != prev_scroll_off:
+            full = True
+            x11_fill_rect(win, 0, 0, win.w, win.h, TERM_DEFAULT_BG)
+    elif scroll_off != prev_scroll_off:
+        full = True
+        x11_fill_rect(win, 0, 0, win.w, win.h, TERM_DEFAULT_BG)
+
+    min_dirty_y = win.h
+    max_dirty_y = -1
+    row = 0
+    while row < t.rows:
+        cur_touch = (scroll_off == 0 and (row == t.cur_row or (not shifted and prev_scroll_off == 0 and row == prev_cur_y)))
+        need = full or (@load8(t.dirty_rows + row) != 0) or cur_touch
+        if need:
+            @store8(t.dirty_rows + row, 0)
+            ly = PAD_Y + row * CELL_H
+            py = py0 + row * ch_px
+            x11_fill_rect_px(win, 0, py, win.pw, ch_px, TERM_DEFAULT_BG)
+            rptr = xterm_view_row(t, row - scroll_off)
+            if rptr != 0:
+                col = 0
+                while col < t.cols:
+                    cp = rptr + col * 16
+                    ch = @load32(cp + 0) & 0xffffffff
+                    fg = @load32(cp + 4) & 0xffffff
+                    bg = @load32(cp + 8) & 0xffffff
+                    attr = @load32(cp + 12) & 0xffffffff
+                    if (attr & ATTR_REVERSE) != 0:
+                        tmp = fg; fg = bg; bg = tmp
+                    if (attr & ATTR_DIM) != 0:
+                        fg = _blend_dim(fg, bg)
+                    cx_px = px0 + col * cw_px
+                    if bg != TERM_DEFAULT_BG:
+                        x11_fill_rect_px(win, cx_px, py, cw_px, ch_px, bg)
+                    if ch > 32 and (attr & ATTR_HIDDEN) == 0:
+                        font = f_semi if (attr & ATTR_BOLD) != 0 else f_reg
+                        ui_blit_glyph_px(win, font, ch, cx_px, py + base_px, fg, 255, cx_px + cw_px + 2 * s)
+                    if (attr & ATTR_UNDERLINE) != 0:
+                        x11_fill_rect_px(win, cx_px, py + ch_px - 2 * s, cw_px, s, fg)
+                    if (attr & ATTR_STRIKE) != 0:
+                        x11_fill_rect_px(win, cx_px, py + ch_px // 2, cw_px, s, fg)
+                    col += 1
+            if scroll_off == 0 and t.cursor_visible and row == t.cur_row and t.cur_col >= 0 and t.cur_col < t.cols:
+                if win.focused:
+                    lx_c = PAD_X + (t.cols * CELL_W - 2 if t.pending_wrap else t.cur_col * CELL_W)
+                    x11_fill_rect(win, lx_c, ly + 1, 2, 16, TERM_CURSOR_RGB)
+                else:
+                    ui_stroke_rrect(win, PAD_X + t.cur_col * CELL_W, ly + 1, CELL_W, 17, 1, TERM_CURSOR_RGB, 140)
+            if ly < min_dirty_y: min_dirty_y = ly
+            if ly + CELL_H > max_dirty_y: max_dirty_y = ly + CELL_H
+        row += 1
+
+    sb_drawn = t.sb_count > 0
+    if sb_drawn:
+        _render_scrollbar(win, t, scroll_off, sb_hover, sb_drag, sb_vis_ticks, geom)
+
+    if full or shifted:
+        x11_present_all(win)
+    elif max_dirty_y > min_dirty_y:
+        if sb_drawn and (t.sb_pushed != prev_sb_pushed or scroll_off != prev_scroll_off):
+            x11_present_all(win)
+        else:
+            x11_present_rows(win, min_dirty_y, max_dirty_y - min_dirty_y)
+
+def main() -> word:
+    argv = proc_args()
+    title = "Terminal"
+    start_dir = "/data"
+    cmd_path = ""
+    cmd_args = @alloc(64 * 8)
+    cmd_argc = 0
+    i = 1
+    while i < argv.len:
+        a = argv[i]
+        if a == "--title" and i + 1 < argv.len:
+            title = argv[i + 1]; i += 2
+        elif a == "--dir" and i + 1 < argv.len:
+            start_dir = argv[i + 1]; i += 2
+        elif a == "--" and i + 1 < argv.len:
+            cmd_path = argv[i + 1]
+            j = i + 2
+            while j < argv.len and cmd_argc < 63:
+                @store64(cmd_args + cmd_argc * 8, _cstr(argv[j]))
+                cmd_argc += 1
+                j += 1
+            break
+        else:
+            i += 1
+
+    win = x11_open(title, DEFAULT_W, DEFAULT_H, 0, 0)
+    if (win as word) == 0:
+        return 1
+
+    # Load native 1x or 2x JetBrains Mono Regular (400) & SemiBold (600) with /tmp RAM-VFS cache
+    sc2 = win.scale >= 2
+    reg_len = TERM_FONT_REG2_RAW_LEN if sc2 else TERM_FONT_REG1_RAW_LEN
+    semi_len = TERM_FONT_SEMI2_RAW_LEN if sc2 else TERM_FONT_SEMI1_RAW_LEN
+    reg_cp = "/tmp/.fc-treg2" if sc2 else "/tmp/.fc-treg1"
+    semi_cp = "/tmp/.fc-tsemi2" if sc2 else "/tmp/.fc-tsemi1"
+    f_reg = ui_try_load_font(reg_cp, reg_len)
+    if (f_reg as word) == 0:
+        f_reg = ui_load_font_and_cache(reg_cp, term_font_reg2_b64() if sc2 else term_font_reg1_b64(), reg_len)
+    f_semi = ui_try_load_font(semi_cp, semi_len)
+    if (f_semi as word) == 0:
+        f_semi = ui_load_font_and_cache(semi_cp, term_font_semi2_b64() if sc2 else term_font_semi1_b64(), semi_len)
+
+    cols = (win.w - PAD_X * 2) // CELL_W
+    rows = (win.h - PAD_Y * 2) // CELL_H
+    if cols < 20: cols = 20
+    if rows < 6: rows = 6
+    term = xterm_new(cols, rows)
+
+    # Concise 2-line Neurodesktop welcome banner (or loading cue for streaming containers)
+    if cmd_path.len == 0:
+        banner = "\x1b[1;92mNeurodesktop Web\x1b[0m  \x1b[90m\xc2\xb7  Linux x86_64\x1b[0m\r\n\x1b[90mWorkspace  \x1b[0m/data    \x1b[90mHome  \x1b[0m~\r\n\r\n"
+        xterm_feed(term, to_bytes(banner))
+    else:
+        banner = "\x1b[90mStarting container shell…\x1b[0m\r\n"
+        xterm_feed(term, to_bytes(banner))
+
+    # Paint window immediately BEFORE spawning child shell so streaming containers show instant UI feedback!
+    scroll_off = 0
+    prev_scroll_off = 0
+    prev_cur_y = term.cur_row
+    prev_sb_pushed = term.sb_pushed
+    last_title_seq = 0
+    last_cr = False
+    sb_hover = False
+    sb_drag = False
+    sb_drag_grab = 0
+    sb_vis_ticks = 0
+    sb_geom = @alloc(24)
+    _render_term(win, term, f_reg, f_semi, scroll_off, prev_scroll_off, True, False, -1, prev_sb_pushed, False, False, 0, sb_geom)
+
+    pts_box = @alloc(8)
+    mfd = _open_pty_master(cols, rows, pts_box)
+    pts_num = @load64(pts_box)
+    @release(pts_box, 8)
+    if mfd < 0:
+        err = "\x1b[31mFailed to open /dev/ptmx\x1b[0m\r\n"
+        xterm_feed(term, to_bytes(err))
+        _render_term(win, term, f_reg, f_semi, 0, 0, True, False, -1, prev_sb_pushed, False, False, 0, sb_geom)
+        return 1
+
+    child_pid = _spawn_shell_on_pty(pts_num, start_dir, cmd_path, cmd_args, cmd_argc)
+
+    ev = X11Event(0, 0, 0, 0, 0, 0, 0)
+    pbuf = @alloc(32768)
+    kbuf = @alloc(16)
+    pfds = @alloc(16)
+    running = True
+
+    while running and not win.closed:
+        @store32(pfds + 0, win.fd & 0xffffffff); @store16(pfds + 4, 1); @store16(pfds + 6, 0)
+        @store32(pfds + 8, mfd & 0xffffffff); @store16(pfds + 12, 1); @store16(pfds + 14, 0)
+        timeout = 30 if sb_vis_ticks > 0 else 50
+        linux_sys(SYS_POLL, pfds, 2, timeout, 0, 0, 0)
+
+        need_full = False
+        need_draw = False
+        need_sb_only = False
+
+        if sb_vis_ticks > 0 and scroll_off == 0 and not sb_drag:
+            sb_vis_ticks -= 1
+            if sb_vis_ticks == 0:
+                need_sb_only = True
+
+        # 1. Drain PTY output -> zero-allocation CRLF xterm state machine
+        drained = 0
+        while drained < 131072:
+            got = linux_sys(SYS_READ, mfd, pbuf, 32768, 0, 0, 0)
+            if got > 0:
+                last_cr = xterm_output_ptr(term, pbuf, got, last_cr)
+                if not sb_drag:
+                    scroll_off = 0
+                need_draw = True
+                drained += got
+            else:
+                break
+
+        rep = xterm_take_replies(term)
+        if rep.len > 0:
+            linux_sys(SYS_WRITE, mfd, rep.ptr, rep.len, 0, 0, 0)
+        @free(rep)
+
+        if term.title_seq != last_title_seq:
+            last_title_seq = term.title_seq
+            nt = xterm_title(term)
+            if nt.len > 0:
+                x11_set_title(win, nt)
+
+        # 2. Drain X11 events (coalescing rapid motion during scrollbar drag!)
+        x11_pump_rx(win)
+        while x11_pop_event(win, ev):
+            if ev.kind == XEV_CLOSE:
+                running = False
+                break
+            elif ev.kind == XEV_EXPOSE or ev.kind == XEV_FOCUS_IN or ev.kind == XEV_FOCUS_OUT:
+                need_full = True
+            elif ev.kind == XEV_CONFIGURE:
+                if ev.w >= 160 and ev.h >= 100 and (ev.w != win.w or ev.h != win.h):
+                    x11_resize_fb(win, ev.w, ev.h)
+                    nc = (win.w - PAD_X * 2) // CELL_W
+                    nr = (win.h - PAD_Y * 2) // CELL_H
+                    if nc < 20: nc = 20
+                    if nr < 6: nr = 6
+                    if nc != term.cols or nr != term.rows:
+                        xterm_resize(term, nc, nr)
+                        _set_winsz(mfd, nc, nr)
+                        scroll_off = 0
+                        prev_scroll_off = 0
+                    need_full = True
+            elif ev.kind == XEV_MOTION:
+                if sb_drag:
+                    if _sb_geom(win, term, scroll_off, sb_geom):
+                        th = @load64(sb_geom + 8)
+                        mt = @load64(sb_geom + 16)
+                        ns = _sb_scroll_from_y(win, term, ev.y - sb_drag_grab, th, mt)
+                        if ns != scroll_off:
+                            scroll_off = ns
+                            need_draw = True
+                else:
+                    nh = ev.x >= win.w - 18 and term.sb_count > 0
+                    if nh != sb_hover:
+                        sb_hover = nh
+                        need_sb_only = True
+            elif ev.kind == XEV_BTN_UP:
+                if ev.detail == 1 and sb_drag:
+                    sb_drag = False
+                    sb_vis_ticks = 30
+                    sb_hover = ev.x >= win.w - 18 and term.sb_count > 0
+                    need_sb_only = True
+            elif ev.kind == XEV_KEY_DOWN:
+                # Shift+PageUp / Shift+PageDown scrollback
+                if ev.detail == 112 and (ev.state & 1) != 0:
+                    scroll_off += 6
+                    if scroll_off > term.sb_count: scroll_off = term.sb_count
+                    sb_vis_ticks = 30
+                    need_draw = True
+                elif ev.detail == 117 and (ev.state & 1) != 0:
+                    scroll_off -= 6
+                    if scroll_off < 0: scroll_off = 0
+                    sb_vis_ticks = 30
+                    need_draw = True
+                else:
+                    kn = x11_key_to_pty(ev.detail, ev.state, kbuf)
+                    if kn > 0:
+                        if scroll_off != 0:
+                            scroll_off = 0
+                            need_draw = True
+                        linux_sys(SYS_WRITE, mfd, kbuf, kn, 0, 0, 0)
+            elif ev.kind == XEV_BTN_DOWN:
+                if ev.detail == 1 and ev.x >= win.w - 18 and term.sb_count > 0:
+                    if _sb_geom(win, term, scroll_off, sb_geom):
+                        ty = @load64(sb_geom + 0)
+                        th = @load64(sb_geom + 8)
+                        mt = @load64(sb_geom + 16)
+                        sb_drag = True
+                        sb_hover = True
+                        sb_vis_ticks = 30
+                        if ev.y >= ty and ev.y <= ty + th:
+                            sb_drag_grab = ev.y - ty
+                            need_sb_only = True
+                        else:
+                            sb_drag_grab = th // 2
+                            ns = _sb_scroll_from_y(win, term, ev.y - sb_drag_grab, th, mt)
+                            if ns != scroll_off:
+                                scroll_off = ns
+                                need_draw = True
+                            else:
+                                need_sb_only = True
+                elif ev.detail == 4 and term.sb_count > 0:
+                    scroll_off += 3
+                    if scroll_off > term.sb_count: scroll_off = term.sb_count
+                    sb_vis_ticks = 30
+                    need_draw = True
+                elif ev.detail == 5 and scroll_off > 0:
+                    scroll_off -= 3
+                    if scroll_off < 0: scroll_off = 0
+                    sb_vis_ticks = 30
+                    need_draw = True
+
+        # 3. Check if child shell exited
+        if child_pid > 0:
+            st = @alloc(4)
+            wp = linux_sys(SYS_WAIT4, child_pid, st, 1, 0, 0, 0)
+            @release(st, 4)
+            if wp == child_pid:
+                running = False
+
+        if need_full or need_draw or need_sb_only:
+            _render_term(
+                win, term, f_reg, f_semi, scroll_off, prev_scroll_off,
+                need_full, (need_sb_only and not need_draw and not need_full),
+                prev_cur_y, prev_sb_pushed, sb_hover, sb_drag, sb_vis_ticks, sb_geom
+            )
+            prev_cur_y = term.cur_row
+            prev_sb_pushed = term.sb_pushed
+            prev_scroll_off = scroll_off
+
+    if child_pid > 0:
+        linux_sys(SYS_KILL, 0 - child_pid, 9, 0, 0, 0, 0)
+        linux_sys(SYS_KILL, child_pid, 9, 0, 0, 0, 0)
+    linux_sys(SYS_CLOSE, mfd, 0, 0, 0, 0, 0)
+    x11_close(win)
+    return 0

@@ -1,6 +1,8 @@
 import kernelWasm from "unkernel/unkernel.wasm?url";
 import { createKernel, type CommandsOption, type Fs, type KernelHandle } from "unkernel/web";
-import { prepareCpus } from "../cpus.ts";
+import { createKernel as createLinuxEmuKernel } from "../linuxemu/web.ts";
+import { isLinuxEmu } from "../engine.ts";
+import { ensureIsolation, prepareCpus } from "../cpus.ts";
 
 // Neurodesktop's sizes: ask for 4 GiB, then step down until the browser agrees.
 const MEMORY_MIB = 4096;
@@ -26,13 +28,30 @@ export interface BootOptions {
 export async function bootContainerKernel(options: BootOptions): Promise<KernelHandle> {
   const cpus = options.cpus ?? await prepareCpus(options.log, options.serviceWorker);
   if (cpus === undefined) return new Promise<never>(() => {});
-  options.log(`Booting with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
+  if (isLinuxEmu()) {
+    if (!crossOriginIsolated && await ensureIsolation(options.log, options.serviceWorker) === "reloading") {
+      return new Promise<never>(() => {});
+    }
+    options.log(`Booting linuxemu x86_64 with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
+    return (await createLinuxEmuKernel({
+      worker: true,
+      cpus,
+      mounts: options.mounts as unknown as Record<string, import("../linuxemu/types.ts").FsSource>,
+      log: options.log,
+      commands: options.commands as unknown as import("../linuxemu/types.ts").CommandsOption,
+    })) as unknown as KernelHandle;
+  }
+  const mobile =
+    (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
+    /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent ?? "");
+  const effectiveCpus = mobile && options.cpus === undefined ? 1 : cpus;
+  options.log(`Booting with ${effectiveCpus} vCPU${effectiveCpus === 1 ? "" : "s"}\n`);
   return createKernel({
     kernel: kernelWasm,
     worker: true,
-    cpus,
-    memoryMiB: MEMORY_MIB,
-    memoryFallbackMiB: [...MEMORY_FALLBACK_MIB],
+    cpus: effectiveCpus,
+    memoryMiB: mobile ? 256 : MEMORY_MIB,
+    memoryFallbackMiB: mobile ? [192, 128, 96, 64] : [...MEMORY_FALLBACK_MIB],
     mounts: options.mounts,
     log: options.log,
     commands: options.commands,

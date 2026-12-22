@@ -1,4 +1,5 @@
 import { webCpuBlocker } from "unkernel/web";
+import { isLinuxEmu } from "./engine.ts";
 
 const ISOLATION_RELOAD_KEY = "neurodesktop-isolation-reload";
 
@@ -52,8 +53,9 @@ export async function prepareCpus(log: (message: string) => void, isolationWorke
   const suggested = Math.min(mobile ? 2 : 4, Math.max(2, Math.floor(threads / 2)));
   const requested = Number(new URLSearchParams(location.search).get("cpus"));
   const cpus = Math.min(16, threads, Number.isInteger(requested) && requested > 0 ? requested : suggested);
-  if (cpus === 1) return 1;
+  if (cpus === 1 && !isLinuxEmu()) return 1;
   if (await ensureIsolation(log, isolationWorker) === "reloading") return;
+  if (cpus === 1) return 1;
   const blocker = webCpuBlocker({ worker: true });
   if (blocker) log(`\nUsing one vCPU: ${blocker}\n`);
   return blocker ? 1 : cpus;

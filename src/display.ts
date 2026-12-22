@@ -1,7 +1,14 @@
 import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/web";
+import type { KernelHandle as LinuxEmuHandle } from "./linuxemu/types.ts";
 
 export function desktopSize(element: HTMLElement) {
   const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
+  if (document.body.classList.contains("engine-linuxemu")) {
+    return {
+      width: Math.max(320, Math.min(2560, Math.round(width))),
+      height: Math.max(200, Math.min(1600, Math.round(height))),
+    };
+  }
   const cap = Math.min(1440 / width, 900 / height);
   if (matchMedia("(pointer: coarse)").matches) {
     // Xorg needs at least 320x200. Scale both axes together when the keyboard
@@ -14,9 +21,13 @@ export function desktopSize(element: HTMLElement) {
   return { width: Math.max(640, Math.round(width * scale)), height: Math.max(480, Math.round(height * scale)) };
 }
 
-export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) {
-  const ctx = canvas.getContext("2d", { alpha: false })!;
-  const gpu = vm.gl?.gpu;
+export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCanvasElement, signal: AbortSignal) {
+  const isWebGpuDirect = typeof (vm as LinuxEmuHandle).attachCanvas === "function";
+  const ctx = isWebGpuDirect ? null : canvas.getContext("2d", { alpha: false })!;
+  if (isWebGpuDirect && vm.display?.mode) {
+    canvas.style.setProperty("--screen-aspect", String(vm.display.mode.width / vm.display.mode.height));
+  }
+  const gpu = (vm as WorkerKernel).gl?.gpu;
   if (gpu) gpu.batchScanout = true;
   const input = vm.evdev!;
   const host = canvas.parentElement!;
@@ -24,8 +35,9 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
   let lastFrame = -1;
   let pixels: ImageData | undefined;
   const draw = () => {
+    if (isWebGpuDirect) return;
     const mode = vm.display?.mode;
-    if (mode) {
+    if (mode && ctx) {
       const changed = canvas.width !== mode.width || canvas.height !== mode.height;
       if (changed) {
         canvas.style.setProperty("--screen-aspect", String(mode.width / mode.height));
@@ -34,18 +46,19 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
       }
       const gpuFrame = gpu?.drawFrame(ctx, changed);
       if (gpuFrame == null) {
-        if (changed || vm.frameSeq !== lastFrame) {
+        const wvm = vm as WorkerKernel;
+        if (changed || wvm.frameSeq !== lastFrame) {
           if (!pixels || changed) pixels = ctx.createImageData(mode.width, mode.height);
-          if (vm.frame(pixels.data)) {
+          if (wvm.frame(pixels.data)) {
             ctx.putImageData(pixels, 0, 0);
-            lastFrame = vm.frameSeq;
+            lastFrame = wvm.frameSeq;
           }
-        } else vm.requestFrame();
+        } else wvm.requestFrame();
       }
     }
     frameId = requestAnimationFrame(draw);
   };
-  draw();
+  if (!isWebGpuDirect) draw();
 
   let resizeTimer = 0;
   const resize = new ResizeObserver(() => {
@@ -54,10 +67,14 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
       const size = desktopSize(host);
       if (size.width === vm.display?.mode?.width && size.height === vm.display.mode.height) return;
       vm.updateDisplaySize(size);
-      // This guest has no udev daemon to tell Xorg about the KMS hotplug.
-      await vm.exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
-        user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
-      }).catch(() => {});
+      if (isWebGpuDirect) {
+        canvas.style.setProperty("--screen-aspect", String(size.width / size.height));
+      } else {
+        // This guest has no udev daemon to tell Xorg about the KMS hotplug.
+        await (vm as WorkerKernel).exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
+          user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
+        }).catch(() => {});
+      }
     }, 200);
   });
   resize.observe(host);
@@ -181,7 +198,7 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
       const code = domCodeToLinux(event.code);
       if (!code) return;
       event.preventDefault();
-      if (event.repeat) return;
+      if (event.repeat && !(isWebGpuDirect && type === "keydown")) return;
       if (type === "keydown") keys.add(code); else keys.delete(code);
       input.key(code, type === "keydown");
     }, { signal });
