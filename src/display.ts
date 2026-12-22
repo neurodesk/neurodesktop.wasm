@@ -1,16 +1,39 @@
 import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/web";
 import type { KernelHandle as LinuxEmuHandle } from "./linuxemu/types.ts";
 
-export function desktopSize(element: HTMLElement) {
+export interface DesktopSizeOptions {
+  /** `"fit"` caps to 1440×900 (default); `"1:1"` uses bounded HiDPI physical pixels (DPR <= maxDpr). */
+  scaleMode?: "fit" | "1:1";
+  /** Maximum devicePixelRatio multiplier in `"1:1"` mode (default 2). */
+  maxDpr?: number;
+}
+
+export function desktopSize(element: HTMLElement, options: DesktopSizeOptions = {}) {
   const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
-  if (document.body.classList.contains("engine-linuxemu")) {
+  if (typeof document !== "undefined" && document.body?.classList.contains("engine-linuxemu")) {
     return {
       width: Math.max(320, Math.min(2560, Math.round(width))),
       height: Math.max(200, Math.min(1600, Math.round(height))),
     };
   }
+  if (options.scaleMode === "1:1") {
+    const rawDpr =
+      typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const dpr = Math.min(options.maxDpr ?? 3, rawDpr);
+    const maxW = 2560;
+    const maxH = 1600;
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    const cap = Math.min(1, maxW / targetW, maxH / targetH);
+    return {
+      width: Math.max(640, Math.round(targetW * cap)),
+      height: Math.max(480, Math.round(targetH * cap)),
+    };
+  }
   const cap = Math.min(1440 / width, 900 / height);
-  if (matchMedia("(pointer: coarse)").matches) {
+  if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) {
     // Xorg needs at least 320x200. Scale both axes together when the keyboard
     // leaves a shorter viewport so the canvas can still use its full width.
     const density = document.body.hasAttribute("data-compact-keyboard") ? 1.25 : 1;
@@ -21,7 +44,29 @@ export function desktopSize(element: HTMLElement) {
   return { width: Math.max(640, Math.round(width * scale)), height: Math.max(480, Math.round(height * scale)) };
 }
 
-export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCanvasElement, signal: AbortSignal) {
+export interface DesktopOptions {
+  /** After the display changed size, tells the guest's X server. Default: xrandr in the desktop guest. */
+  resized?: (signal: AbortSignal) => Promise<void>;
+  /** Custom target display size calculator (e.g. for Fit vs 1:1 HiDPI). Defaults to `desktopSize(host)`. */
+  size?: (host: HTMLElement) => { width: number; height: number };
+  /**
+   * Device pixel ratio divisor applied to CSS sizing in `"1:1"` mode so HiDPI displays
+   * render crisp 1:1 physical pixels (`mode.width / dpr` CSS px) instead of magnifying 2x.
+   */
+  dpr?: () => number;
+}
+
+export interface AttachedDesktop {
+  /** Triggers an immediate debounced KMS resize recalculation (e.g. on Fit/1:1 or fullscreen toggle). */
+  requestResize(): void;
+}
+
+export function attachDesktop(
+  vm: WorkerKernel | LinuxEmuHandle,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+  options: DesktopOptions = {},
+): AttachedDesktop {
   const isWebGpuDirect = typeof (vm as LinuxEmuHandle).attachCanvas === "function";
   const ctx = isWebGpuDirect ? null : canvas.getContext("2d", { alpha: false })!;
   if (isWebGpuDirect && vm.display?.mode) {
@@ -33,14 +78,28 @@ export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCan
   const host = canvas.parentElement!;
   let frameId = 0;
   let lastFrame = -1;
+  let lastDpr = 0;
   let pixels: ImageData | undefined;
+  const currentDpr = () => {
+    const raw = options.dpr ? options.dpr() : 1;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  };
+  const syncCanvasCssSize = (width: number, height: number, dpr: number) => {
+    canvas.style.setProperty("--screen-aspect", String(width / height));
+    canvas.style.setProperty("--screen-css-w", `${width / dpr}px`);
+    canvas.style.setProperty("--screen-css-h", `${height / dpr}px`);
+  };
   const draw = () => {
     if (isWebGpuDirect) return;
     const mode = vm.display?.mode;
     if (mode && ctx) {
+      const dpr = currentDpr();
       const changed = canvas.width !== mode.width || canvas.height !== mode.height;
+      if (changed || dpr !== lastDpr) {
+        lastDpr = dpr;
+        syncCanvasCssSize(mode.width, mode.height, dpr);
+      }
       if (changed) {
-        canvas.style.setProperty("--screen-aspect", String(mode.width / mode.height));
         canvas.width = mode.width;
         canvas.height = mode.height;
       }
@@ -61,26 +120,34 @@ export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCan
   if (!isWebGpuDirect) draw();
 
   let resizeTimer = 0;
-  const resize = new ResizeObserver(() => {
+  const scheduleResize = (delayMs = 200) => {
     clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(async () => {
-      const size = desktopSize(host);
+      // A hidden host (another tab in front) or aborted session keeps the current size.
+      if (signal.aborted || !host.clientWidth || !host.clientHeight) return;
+      const size = options.size ? options.size(host) : desktopSize(host);
       if (size.width === vm.display?.mode?.width && size.height === vm.display.mode.height) return;
       vm.updateDisplaySize(size);
       if (isWebGpuDirect) {
         canvas.style.setProperty("--screen-aspect", String(size.width / size.height));
-      } else {
-        // This guest has no udev daemon to tell Xorg about the KMS hotplug.
-        await (vm as WorkerKernel).exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
-          user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
-        }).catch(() => {});
+        return;
       }
-    }, 200);
-  });
+      // This guest has no udev daemon to tell Xorg about the KMS hotplug.
+      if (options.resized) {
+        await options.resized(signal).catch(() => {});
+        return;
+      }
+      await (vm as WorkerKernel).exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
+        user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
+      }).catch(() => {});
+    }, delayMs);
+  };
+  const resize = new ResizeObserver(() => scheduleResize(200));
   resize.observe(host);
   type Point = { clientX: number; clientY: number };
   function position(point: Point) {
     const bounds = canvas.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
     input.moveTo((point.clientX - bounds.left) / bounds.width, (point.clientY - bounds.top) / bounds.height);
   }
   const keys = new Set<number>();
@@ -198,6 +265,7 @@ export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCan
       const code = domCodeToLinux(event.code);
       if (!code) return;
       event.preventDefault();
+      event.stopPropagation();
       if (event.repeat && !(isWebGpuDirect && type === "keydown")) return;
       if (type === "keydown") keys.add(code); else keys.delete(code);
       input.key(code, type === "keydown");
@@ -212,4 +280,16 @@ export function attachDesktop(vm: WorkerKernel | LinuxEmuHandle, canvas: HTMLCan
     resize.disconnect();
     release();
   }, { once: true });
+
+  return {
+    requestResize: () => {
+      const mode = vm.display?.mode;
+      if (mode) {
+        const dpr = currentDpr();
+        lastDpr = dpr;
+        syncCanvasCssSize(mode.width, mode.height, dpr);
+      }
+      scheduleResize(50);
+    },
+  };
 }

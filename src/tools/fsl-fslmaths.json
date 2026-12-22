@@ -1,0 +1,49 @@
+{
+  "id": "fsl-fslmaths",
+  "name": "fsl fslmaths (threshold & binarize)",
+  "description": "FSL fslmaths: threshold a NIfTI volume and optionally binarize it into a 0/1 mask.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslmaths [INPUT] [THR] [BIN] [OUTPUT]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input NIfTI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "threshold",
+      "name": "Lower intensity threshold (-thr)",
+      "description": "Zero voxels strictly below this threshold.",
+      "type": "Number",
+      "value-key": "[THR]",
+      "command-line-flag": "-thr",
+      "optional": true,
+      "default-value": 0.5
+    },
+    {
+      "id": "binarize",
+      "name": "Binarize output (-bin)",
+      "description": "Set all non-zero voxels to 1.",
+      "type": "Flag",
+      "value-key": "[BIN]",
+      "command-line-flag": "-bin",
+      "optional": true,
+      "default-value": true
+    },
+    {
+      "id": "output",
+      "name": "Output NIfTI volume",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "mask_bin.nii.gz",
+      "output": true
+    }
+  ],
+  "output-files": [
+    { "id": "result", "name": "Processed NIfTI volume", "path-template": "[OUTPUT:strip_nii].nii.gz", "kind": "nifti" }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "id": "fsl-fslmeants",
+  "name": "fsl fslmeants",
+  "description": "FSL fslmeants: extract average time-series (or first eigenvariate) from a 4D NIfTI volume across all non-zero voxels or within a binary ROI mask.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslmeants [INPUT] [OUTPUT] [MASK] [EIG] [TRANSPOSE]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 4D NIfTI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "command-line-flag": "-i",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output time-series text file",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "command-line-flag": "-o",
+      "default-value": "roi_timeseries.txt",
+      "output": true
+    },
+    {
+      "id": "mask",
+      "name": "Binary ROI mask",
+      "description": "Optional 3D mask restricting extraction to non-zero voxels (-m).",
+      "type": "File",
+      "value-key": "[MASK]",
+      "command-line-flag": "-m",
+      "optional": true,
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "eig",
+      "name": "Compute first eigenvariate instead of mean",
+      "type": "Flag",
+      "value-key": "[EIG]",
+      "command-line-flag": "--eig",
+      "optional": true
+    },
+    {
+      "id": "transpose",
+      "name": "Transpose output (rows = voxels/ROIs, cols = time)",
+      "type": "Flag",
+      "value-key": "[TRANSPOSE]",
+      "command-line-flag": "--transpose",
+      "optional": true
+    }
+  ],
+  "output-files": [
+    {
+      "id": "timeseries",
+      "name": "Extracted ROI time-series text",
+      "path-template": "[OUTPUT]",
+      "kind": "file"
+    }
+  ]
+}

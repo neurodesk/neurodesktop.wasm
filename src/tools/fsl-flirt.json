@@ -1,0 +1,79 @@
+{
+  "id": "fsl-flirt",
+  "name": "fsl flirt",
+  "description": "FSL FLIRT (FMRIB's Linear Image Registration Tool): affine linear registration of a source volume to a reference MRI volume.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "flirt -in [INPUT] -ref [REFERENCE] -out [OUTPUT] [DOF] [COST] [INTERP] [OMAT]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input moving volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "reference",
+      "name": "Reference target volume",
+      "type": "File",
+      "value-key": "[REFERENCE]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output registered volume",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "registered.nii.gz",
+      "output": true
+    },
+    {
+      "id": "dof",
+      "name": "Degrees of freedom (-dof)",
+      "description": "6 = rigid-body, 7 = global rescale, 9 = traditional, 12 = full affine.",
+      "type": "Number",
+      "value-key": "[DOF]",
+      "command-line-flag": "-dof",
+      "optional": true,
+      "default-value": 12,
+      "value-choices": [6, 7, 9, 12]
+    },
+    {
+      "id": "cost",
+      "name": "Cost function (-cost)",
+      "type": "String",
+      "value-key": "[COST]",
+      "command-line-flag": "-cost",
+      "optional": true,
+      "default-value": "corratio",
+      "value-choices": ["corratio", "mutualinfo", "normmi", "normcorr", "leastsq"]
+    },
+    {
+      "id": "interp",
+      "name": "Interpolation (-interp)",
+      "type": "String",
+      "value-key": "[INTERP]",
+      "command-line-flag": "-interp",
+      "optional": true,
+      "default-value": "trilinear",
+      "value-choices": ["trilinear", "nearestneighbour", "sinc", "spline"]
+    },
+    {
+      "id": "omat",
+      "name": "Output affine matrix (-omat)",
+      "description": "Optional workspace filename to save the 4x4 transformation matrix.",
+      "type": "String",
+      "value-key": "[OMAT]",
+      "command-line-flag": "-omat",
+      "optional": true,
+      "default-value": "",
+      "output": true
+    }
+  ],
+  "output-files": [
+    { "id": "registered", "name": "Registered image", "path-template": "[OUTPUT]", "kind": "nifti" },
+    { "id": "matrix", "name": "Affine transform matrix", "path-template": "[OMAT]", "kind": "file" }
+  ]
+}

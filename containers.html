@@ -9,6 +9,80 @@
     <header>
       <h1>Containers</h1>
       <span class="header-status">
+        <label class="persist-toggle" title="Persist /data files in browser OPFS across reloads and views (Containers, VS Code, JupyterLite)">
+          <input id="persist-data" type="checkbox" disabled>
+          <span>Persist /data</span>
+        </label>
+        <span id="persist-note" class="muted" hidden></span>
+        <button id="persist-reload" class="persist-reload" type="button" hidden title="Another tab released the /data OPFS write lock. Reload to take ownership and resume saving.">Reload &amp; Take Lock</button>
+        <details id="storage-menu" class="storage-menu">
+          <summary>Storage</summary>
+          <div class="storage-popover">
+            <div id="storage-lock-banner" class="storage-lock-banner" hidden>
+              <span>Another tab closed — /data write lock is free.</span>
+              <button id="storage-reload-lock" type="button">Reload &amp; Take Lock</button>
+            </div>
+            <div id="storage-summary" class="muted">Loading storage stats…</div>
+            <label class="storage-row">
+              <span>CVMFS budget</span>
+              <select id="cvmfs-budget">
+                <option value="auto">Auto (50% quota, ≥1 GiB)</option>
+                <option value="1g">1 GiB</option>
+                <option value="4g">4 GiB</option>
+                <option value="unlimited">Unlimited</option>
+              </select>
+            </label>
+            <label class="storage-row">
+              <span>Container source</span>
+              <select id="container-source" title="Applies to newly prepared unsaved container builds (locally saved .simg images are always preferred)">
+                <option value="cvmfs">CVMFS (default; saved .simg used first)</option>
+                <option value="auto">Stream .simg → CVMFS (new builds)</option>
+              </select>
+            </label>
+            <div class="storage-actions">
+              <button id="storage-refresh" type="button">Refresh</button>
+              <button id="storage-prune" type="button">Prune CVMFS</button>
+              <button id="storage-clear-cvmfs" type="button">Clear CVMFS</button>
+              <button id="storage-clear-ml" type="button">Clear ML Cache</button>
+              <button id="storage-clear-opfs" type="button">Clear /data OPFS</button>
+              <button id="storage-export-session" type="button" title="Export reproducible notebooks, pipelines, NiiVue bookmarks, and QC reports as a portable .neurodesk-session.zip">Export Session (.zip)</button>
+              <button id="storage-import-session" type="button" title="Import a portable .neurodesk-session.zip bundle into /data with conflict preview">Import Session (.zip)</button>
+              <button id="storage-share-workshop" type="button" title="Generate a 1-click ?bundle= workshop share link from a hosted Zenodo/OSF/GitHub session ZIP">Share Workshop Link…</button>
+              <input id="storage-import-session-input" type="file" accept=".zip,.neurodesk-session.zip,application/zip" hidden>
+            </div>
+            <div id="storage-note" class="muted" hidden></div>
+            <div class="storage-saved-head">
+              <strong>/data Space Breakdown</strong>
+              <span id="storage-usage-total" class="muted"></span>
+            </div>
+            <div id="storage-usage-list" class="storage-saved-list"></div>
+            <div class="storage-saved-head">
+              <strong>Saved container images</strong>
+              <span class="muted">Used on next prepare</span>
+            </div>
+            <div id="storage-saved-list" class="storage-saved-list"></div>
+            <div class="storage-saved-head">
+              <strong>Offline / Workshop Readiness</strong>
+              <span id="storage-offline-status" class="muted"></span>
+            </div>
+            <div id="storage-offline-list" class="storage-saved-list"></div>
+            <div class="storage-actions">
+              <button id="storage-prepare-offline" type="button" title="Install all 12 built-in offline tutorials into /data (non-destructive) and request persistent browser storage">Prepare Offline Workshop</button>
+              <button id="storage-offline-cache-shells" data-testid="storage-offline-cache-shells" type="button" title="Precache host app shells (Desktop, Containers, NiiVue, JupyterLite loader) into verified offline CacheStorage">Cache App Shells</button>
+              <button id="storage-offline-clear-shells" data-testid="storage-offline-clear-shells" type="button" title="Clear opt-in Host App Shell offline cache">Clear Shell Cache</button>
+            </div>
+          </div>
+        </details>
+        <details id="diagnostics-menu" class="storage-menu">
+          <summary>Diagnostics</summary>
+          <div class="storage-popover">
+            <div class="storage-actions">
+              <button id="diagnostics-refresh" type="button">Refresh</button>
+              <button id="diagnostics-copy" type="button">Copy JSON</button>
+            </div>
+            <pre id="diagnostics-output" class="muted">Expand to inspect isolation, WebGPU, CVMFS, and cache status.</pre>
+          </div>
+        </details>
         <span id="traffic" hidden></span>
         <span id="runtime" role="status">Starting…</span>
       </span>
@@ -30,6 +104,7 @@
           <input id="upload-input" type="file" multiple hidden>
         </div>
         <div id="tree" aria-label="Workspace files"></div>
+        <div id="local-folders" aria-label="Local mounted and remembered folders" hidden></div>
       </aside>
       <section id="center">
         <div id="tabs">
@@ -42,6 +117,7 @@
           <div class="section-head">
             <h2>Terminal <span id="terminal-build" class="muted"></span></h2>
             <span id="ports" class="ports" title="Servers listening in the container"></span>
+            <button id="show-display" type="button" title="Start the X server and show it (programs in the terminal use DISPLAY=:0)" hidden>Display</button>
             <span id="shell-mode" class="segmented" role="group" aria-label="Shell">
               <span class="muted">Shell</span>
               <button type="button" data-mode="container" aria-pressed="true" title="A shell inside the selected container">Container</button>
@@ -60,15 +136,22 @@
           <div class="section-head">
             <h2 id="tool-name"></h2>
             <span class="tool-actions">
+              <button id="save-archive" type="button" title="Save this build's .simg container image locally in browser OPFS (used on next container prepare)">Save locally</button>
               <button id="load-module" type="button" title="Load this build in the Modules shell">Load module</button>
               <button id="readme" type="button" title="Show this build's README">README</button>
             </span>
           </div>
+          <div id="save-archive-progress" class="muted" hidden></div>
           <select id="build" aria-label="Build"></select>
           <p id="tool-description" class="muted"></p>
           <div id="tool-form"></div>
           <button id="run" type="button" hidden disabled>Run</button>
           <pre id="console" hidden></pre>
+          <div id="tool-apps" hidden>
+            <h3>Graphical apps <span class="muted">· open on the Display tab</span></h3>
+            <div id="apps" class="chips"></div>
+            <input id="app-args" type="text" spellcheck="false" placeholder="Arguments, relative to /data (e.g. mni152.nii.gz)" aria-label="Arguments for the graphical app">
+          </div>
           <div id="tool-commands">
             <h3>Commands <span class="muted">· click to type in the terminal</span></h3>
             <div id="commands" class="chips"></div>

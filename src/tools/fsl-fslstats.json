@@ -1,0 +1,67 @@
+{
+  "id": "fsl-fslstats",
+  "name": "fsl fslstats",
+  "description": "FSL fslstats: computes image intensity range, mean, standard deviation, and nonzero volume (optionally restricted by a mask).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslstats [INPUT] [MASK] [MIN_MAX] [MEAN] [STD] [VOLUME]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "mask",
+      "name": "Optional ROI mask (-k)",
+      "description": "Restricts all subsequent statistics to nonzero voxels of this mask.",
+      "type": "File",
+      "value-key": "[MASK]",
+      "command-line-flag": "-k",
+      "optional": true,
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "min_max",
+      "name": "Min / Max intensity (-R)",
+      "type": "Flag",
+      "value-key": "[MIN_MAX]",
+      "command-line-flag": "-R",
+      "optional": true,
+      "default-value": true
+    },
+    {
+      "id": "mean",
+      "name": "Nonzero mean (-M)",
+      "type": "Flag",
+      "value-key": "[MEAN]",
+      "command-line-flag": "-M",
+      "optional": true,
+      "default-value": true
+    },
+    {
+      "id": "std",
+      "name": "Nonzero standard deviation (-S)",
+      "type": "Flag",
+      "value-key": "[STD]",
+      "command-line-flag": "-S",
+      "optional": true,
+      "default-value": true
+    },
+    {
+      "id": "volume",
+      "name": "Nonzero voxel count & volume mm³ (-V)",
+      "type": "Flag",
+      "value-key": "[VOLUME]",
+      "command-line-flag": "-V",
+      "optional": true,
+      "default-value": true
+    }
+  ],
+  "output-files": [
+    { "id": "stats", "name": "Summary statistics (stdout)", "path-template": "", "kind": "stdout" }
+  ]
+}

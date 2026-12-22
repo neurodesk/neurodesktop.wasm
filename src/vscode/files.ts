@@ -2,7 +2,7 @@ import { Emitter, Event } from "@codingame/monaco-vscode-api/vscode/vs/base/comm
 import type { IDisposable } from "@codingame/monaco-vscode-api/vscode/vs/base/common/lifecycle";
 import { URI } from "@codingame/monaco-vscode-api/vscode/vs/base/common/uri";
 import {
-  FileChangeType, FileSystemProviderCapabilities, FileSystemProviderError, FileSystemProviderErrorCode, FileType,
+  FileChangeType, FilePermission, FileSystemProviderCapabilities, FileSystemProviderError, FileSystemProviderErrorCode, FileType,
   type IFileChange, type IFileDeleteOptions, type IFileOverwriteOptions, type IFileSystemProviderWithFileReadWriteCapability,
   type IFileWriteOptions, type IStat,
 } from "@codingame/monaco-vscode-files-service-override";
@@ -23,7 +23,7 @@ function translate(cause: unknown, uri: URI): never {
   const message = cause instanceof Error ? cause.message : String(cause);
   if (code === "ENOENT") throw error(`${uri.path} does not exist`, FileSystemProviderErrorCode.FileNotFound);
   if (code === "EEXIST") throw error(`${uri.path} already exists`, FileSystemProviderErrorCode.FileExists);
-  if (code === "EACCES" || code === "EPERM") throw error(message, FileSystemProviderErrorCode.NoPermissions);
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw error(message, FileSystemProviderErrorCode.NoPermissions);
   if (code === "ENOTDIR") throw error(message, FileSystemProviderErrorCode.FileNotADirectory);
   if (code === "EISDIR") throw error(message, FileSystemProviderErrorCode.FileIsADirectory);
   throw error(message, FileSystemProviderErrorCode.Unknown);
@@ -97,7 +97,14 @@ export class WorkspaceProvider implements IFileSystemProviderWithFileReadWriteCa
       const attr = await this.workspace.stat(path);
       const type = attr.type === "dir" || this.workspace.folders.has(path) ? FileType.Directory
         : attr.type === "symlink" ? FileType.SymbolicLink | FileType.File : FileType.File;
-      return { type, mtime: attr.mtimeMs ?? 0, ctime: attr.ctimeMs ?? 0, size: attr.size ?? 0 };
+      const readOnly = this.workspace.isReadOnly(path);
+      return {
+        type,
+        mtime: attr.mtimeMs ?? 0,
+        ctime: attr.ctimeMs ?? 0,
+        size: attr.size ?? 0,
+        permissions: readOnly ? FilePermission.Readonly : undefined,
+      };
     } catch (cause) {
       translate(cause, uri);
     }

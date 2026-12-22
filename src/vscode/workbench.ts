@@ -1,4 +1,6 @@
 import { initialize, LogLevel, type IWorkbenchConstructionOptions } from "@codingame/monaco-vscode-api";
+import { registerServiceInitializeParticipant } from "@codingame/monaco-vscode-api/lifecycle";
+import { ILifecycleService } from "@codingame/monaco-vscode-api/services";
 import getConfigurationServiceOverride, { initUserConfiguration } from "@codingame/monaco-vscode-configuration-service-override";
 import getDialogsServiceOverride from "@codingame/monaco-vscode-dialogs-service-override";
 import getEnvironmentServiceOverride from "@codingame/monaco-vscode-environment-service-override";
@@ -45,13 +47,35 @@ import "@codingame/monaco-vscode-yaml-default-extension";
 import { DATA, type WorkspaceProvider } from "./files.ts";
 import type { ContainerTerminals } from "./terminal.ts";
 
-const workers: Record<string, URL> = {
-  editorWorkerService: new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url),
-  TextMateWorker: new URL("@codingame/monaco-vscode-textmate-service-override/worker", import.meta.url),
-  OutputLinkDetectionWorker: new URL("@codingame/monaco-vscode-output-service-override/worker", import.meta.url),
-  NotebookEditorWorker: new URL("@codingame/monaco-vscode-notebook-service-override/worker", import.meta.url),
-  LocalFileSearchWorker: new URL("@codingame/monaco-vscode-search-service-override/worker", import.meta.url),
-};
+function createWorkbenchWorker(label: string): Worker {
+  switch (label) {
+    case "TextMateWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-textmate-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "OutputLinkDetectionWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-output-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "NotebookEditorWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-notebook-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "LocalFileSearchWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-search-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    default:
+      return new Worker(
+        new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url),
+        { type: "module" },
+      );
+  }
+}
 
 const settings = {
   "workbench.colorTheme": "Default Dark Modern",
@@ -69,9 +93,31 @@ const settings = {
  * The workspace provider and terminal backend come from the page.
  */
 export async function startWorkbench(container: HTMLElement, files: WorkspaceProvider, terminals: ContainerTerminals): Promise<void> {
+  // Monaco's BrowserLifecycleService cancels pending workbench promises with CancellationError("Canceled")
+  // inside `onUnload()`. Hook `ILifecycleService.onWillShutdown` synchronously during service startup
+  // (the same synchronous turn `ILifecycleService` is constructed, before `initialize()` awaits) so
+  // `unloading` flips true ONLY when Monaco actually commits shutdown — covering startup unloads,
+  // unvetoed beforeunload, and pagehide after a vetoed prompt, while staying false if the user chooses Stay.
+  let unloading = false;
+  registerServiceInitializeParticipant(async (accessor) => {
+    accessor.get(ILifecycleService).onWillShutdown(() => {
+      unloading = true;
+    });
+  });
+  window.addEventListener("pagehide", () => {
+    unloading = true;
+  });
+  window.addEventListener("pageshow", () => {
+    unloading = false;
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason as { name?: unknown; message?: unknown } | undefined;
+    if (unloading && reason?.name === "Canceled" && reason?.message === "Canceled") {
+      event.preventDefault();
+    }
+  });
   window.MonacoEnvironment = {
-    getWorkerUrl: (_moduleId, label) => workers[label]?.toString() ?? "",
-    getWorkerOptions: () => ({ type: "module" }),
+    getWorker: (_moduleId, label) => createWorkbenchWorker(label),
   };
   registerFileSystemOverlay(1, files);
   await initUserConfiguration(JSON.stringify(settings, null, 2));

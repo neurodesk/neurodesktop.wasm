@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { PythonKernel, type KernelMessage } from "../container/kernel.ts";
+import type { PythonKernel, KernelMessage } from "../container/kernel.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import type { Catalogue } from "./containers.ts";
 
@@ -214,7 +214,9 @@ class Kernels {
         return this.kernel(build, notebook);
       });
     }
-    const starting = this.runtime.then((runtime) => PythonKernel.start(runtime, build));
+    const starting = Promise.all([this.runtime, import("../container/kernel.ts")]).then(([runtime, { PythonKernel }]) =>
+      PythonKernel.start(runtime, build),
+    );
     starting.catch(() => this.kernels.delete(key));
     this.kernels.set(key, starting);
     return starting;

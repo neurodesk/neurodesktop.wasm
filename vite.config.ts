@@ -1,31 +1,16 @@
 import { readFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
+import { buildHostPrecacheManifest } from "./scripts/build-host-precache.mjs";
 
 export default defineConfig(({ command }) => ({
   base: "./",
-  server: {
-    host: true,
-    allowedHosts: true,
-    headers: {
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
-    },
-  },
-  preview: {
-    host: true,
-    allowedHosts: true,
-    headers: {
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
-    },
-  },
   build: {
     target: "esnext",
-    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html", "jupyter.html"] },
+    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html", "jupyter.html", "niivue.html"] },
   },
   worker: { format: "es" },
   plugins: [{
@@ -76,6 +61,30 @@ export default defineConfig(({ command }) => ({
       const bytes = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
       const asset = this.emitFile({ type: "asset", name: "unkernel.wasm.gz", source: gzipSync(bytes, { level: 9 }) });
       return `export default import.meta.ROLLUP_FILE_URL_${asset}`;
+    },
+  }, {
+    // Ship project & Unkernel GPL-2.0 / MIT license notices alongside built WASM assets.
+    name: "bundle-third-party-licenses",
+    apply: "build",
+    closeBundle() {
+      const root = process.cwd();
+      const out = join(root, "dist", "licenses");
+      mkdirSync(join(out, "unkernel"), { recursive: true });
+      for (const [src, dest] of [
+        ["LICENSE", "LICENSE"],
+        ["THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"],
+        ["node_modules/unkernel/LICENSE", "unkernel/LICENSE"],
+        ["node_modules/unkernel/LICENSE-MIT", "unkernel/LICENSE-MIT"],
+        ["node_modules/unkernel/THIRD-PARTY.md", "unkernel/THIRD-PARTY.md"],
+      ]) {
+        copyFileSync(join(root, src), join(out, dest));
+      }
+    },
+  }, {
+    name: "host-app-precache-manifest",
+    apply: "build",
+    closeBundle() {
+      buildHostPrecacheManifest(join(process.cwd(), "dist"));
     },
   }],
   optimizeDeps: {

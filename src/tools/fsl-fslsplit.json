@@ -1,0 +1,45 @@
+{
+  "id": "fsl-fslsplit",
+  "name": "fsl fslsplit",
+  "description": "FSL fslsplit: split a 4D NIfTI volume into numbered 3D volumes (or slices along -x/-y/-z).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslsplit [INPUT] [OUT_BASE] [AXIS]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 4D NIfTI image",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "out_base",
+      "name": "Output basename prefix",
+      "description": "Prefix for numbered outputs (<prefix>0000.nii.gz, <prefix>0001.nii.gz, ...).",
+      "type": "String",
+      "value-key": "[OUT_BASE]",
+      "default-value": "vol",
+      "output": true
+    },
+    {
+      "id": "axis",
+      "name": "Split axis",
+      "description": "-t = time (4D->3D volumes), -x/-y/-z = spatial slices.",
+      "type": "String",
+      "value-key": "[AXIS]",
+      "optional": true,
+      "default-value": "-t",
+      "value-choices": ["-t", "-x", "-y", "-z"]
+    }
+  ],
+  "output-files": [
+    {
+      "id": "first_volume",
+      "name": "First split NIfTI volume (0000)",
+      "path-template": "[OUT_BASE]0000.nii.gz",
+      "kind": "nifti"
+    }
+  ]
+}

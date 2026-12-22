@@ -1,0 +1,70 @@
+{
+  "id": "fsl-susan",
+  "name": "fsl susan",
+  "description": "FSL SUSAN: edge-preserving nonlinear 2D/3D MRI noise reduction (with n_usans fixed at 0). Brightness threshold is an absolute intensity difference (FEAT uses ~0.75 × median brain intensity); spatial sigma is in mm (FWHM / 2.355).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "susan [INPUT] [BT] [DT] [DIM] [USE_MEDIAN] 0 [OUTPUT]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input NIfTI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "bt",
+      "name": "Brightness threshold",
+      "description": "Absolute intensity threshold separating noise from tissue edges (FEAT default: 0.75 × median brain intensity).",
+      "type": "Number",
+      "value-key": "[BT]",
+      "default-value": 200,
+      "minimum": 0
+    },
+    {
+      "id": "dt",
+      "name": "Spatial sigma (mm)",
+      "description": "Gaussian smoothing standard deviation in mm (sigma = FWHM / 2.355; e.g. 2.12 mm ≈ 5 mm FWHM).",
+      "type": "Number",
+      "value-key": "[DT]",
+      "default-value": 2.12,
+      "minimum": 0.01
+    },
+    {
+      "id": "dim",
+      "name": "Dimensionality",
+      "description": "3 = full 3D smoothing (recommended), 2 = slice-by-slice 2D smoothing.",
+      "type": "Number",
+      "value-key": "[DIM]",
+      "default-value": 3,
+      "value-choices": [3, 2]
+    },
+    {
+      "id": "use_median",
+      "name": "Use local median fallback",
+      "description": "1 = use local median when no neighbors fall within brightness threshold, 0 = Gaussian fallback.",
+      "type": "Number",
+      "value-key": "[USE_MEDIAN]",
+      "default-value": 1,
+      "value-choices": [1, 0]
+    },
+    {
+      "id": "output",
+      "name": "Output smoothed NIfTI",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "susan_smooth.nii.gz",
+      "output": true
+    }
+  ],
+  "output-files": [
+    {
+      "id": "smoothed",
+      "name": "SUSAN smoothed NIfTI image",
+      "path-template": "[OUTPUT:strip_nii].nii.gz",
+      "kind": "nifti"
+    }
+  ]
+}

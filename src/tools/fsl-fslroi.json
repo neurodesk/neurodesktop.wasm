@@ -1,0 +1,51 @@
+{
+  "id": "fsl-fslroi",
+  "name": "fsl fslroi (4D time crop)",
+  "description": "FSL fslroi: extracts a temporal slice/subset of frames from a 4D fMRI or DWI volume (e.g. b=0 extraction or dummy-scan trimming; verified in arm64 CVMFS fsl_arm64_6.0.7.24).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslroi [INPUT] [OUTPUT] [TMIN] [TSIZE]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 4D NIfTI volume",
+      "description": "4D fMRI or DWI volume.",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output cropped volume",
+      "description": "Output NIfTI path.",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "roi_crop.nii.gz",
+      "output": true
+    },
+    {
+      "id": "tmin",
+      "name": "Start frame (tmin, 0-based)",
+      "description": "First 4D frame index to extract (0-based integer).",
+      "type": "Number",
+      "value-key": "[TMIN]",
+      "integer": true,
+      "minimum": 0,
+      "default-value": 0
+    },
+    {
+      "id": "tsize",
+      "name": "Number of frames (tsize)",
+      "description": "Number of consecutive frames to keep (e.g. 1 to extract a single b=0 volume).",
+      "type": "Number",
+      "value-key": "[TSIZE]",
+      "integer": true,
+      "minimum": 1,
+      "default-value": 1
+    }
+  ],
+  "output-files": [
+    { "id": "cropped", "name": "Cropped NIfTI volume", "path-template": "[OUTPUT]", "kind": "nifti" }
+  ]
+}

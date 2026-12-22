@@ -9,6 +9,8 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type { KernelMessage, KernelState, PythonKernel } from "../container/kernel.ts";
 import type { View } from "./viewers.ts";
+import { EMPTY_NOTEBOOK } from "./notebook-empty.ts";
+export { EMPTY_NOTEBOOK };
 
 type Source = string | string[];
 
@@ -478,14 +480,6 @@ class Notebook {
     for (const cell of this.cells) cell.destroy();
   }
 }
-
-/** An empty notebook, as written for a new file. */
-export const EMPTY_NOTEBOOK = JSON.stringify({
-  cells: [{ cell_type: "code", source: [], metadata: {}, outputs: [], execution_count: null }],
-  metadata: { kernelspec: { display_name: "Python 3", language: "python", name: "python3" }, language_info: { name: "python" } },
-  nbformat: 4,
-  nbformat_minor: 5,
-}, null, 1);
 
 /** A Jupyter notebook view whose cells run in the host's kernel. */
 export function notebookView(bytes: Uint8Array, host: NotebookHost): View & { save(): void } {

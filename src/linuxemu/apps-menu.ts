@@ -5,12 +5,23 @@
 //     multi-launcher split button, compact Container Source card, filterable commands & keyboard nav.
 
 import type { ApplicationBuild, ApplicationCatalog, ApplicationLauncher } from "../applications.ts";
-import { architectureOf, formatBuildDate } from "../application-library.ts";
+import { arm64Build } from "../cvmfs/filesystem.ts";
 import { hasIndexedArchive, loadArchiveIndex } from "../archives/source.ts";
 import { archiveHost, type Mirror } from "../archives/mirrors.ts";
 import type { ContainerDownloads, DownloadStatus } from "../container-downloads.ts";
 import { formatBytes } from "../transfers.ts";
 import "./apps-menu.css";
+
+function architectureOf(build: ApplicationBuild): "arm64" | "x86_64" {
+  const declared = (build as { architecture?: string }).architecture;
+  if (declared === "arm64" || declared === "x86_64") return declared;
+  return arm64Build.test(build.id) ? "arm64" : "x86_64";
+}
+
+function formatBuildDate(date: string): string {
+  const match = /^(\d{4})(\d{2})(\d{2})$/.exec(date);
+  return match ? `${match[1]}-${match[2]}-${match[3]}` : date;
+}
 
 const numberFmt = new Intl.NumberFormat();
 const DISMISSED_KEY = "neurodesktop:container-offers-dismissed";
@@ -1405,6 +1416,8 @@ export function setupLinuxEmuApplicationLibrary(downloads: ContainerDownloads, o
         if (!touchInput.matches && dialog.dataset.view !== "detail") search.focus();
       }
     },
+    preview(_nextBuilds: ApplicationBuild[]) {},
+    setStatus(_text: string) {},
     unavailable(reason: string) {
       unavailableReason = reason;
       if (dialog.open) renderAll(false);

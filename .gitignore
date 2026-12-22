@@ -13,4 +13,8 @@
 /jupyter/lib/
 /jupyter/labextension/
 /jupyter/.venv/
+/jupyter/.cache/
 /jupyter/.jupyterlite.doit.db
+/.pytest_cache/
+__pycache__/
+*.pyc

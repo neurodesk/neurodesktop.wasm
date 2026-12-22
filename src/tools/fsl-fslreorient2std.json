@@ -1,0 +1,40 @@
+{
+  "id": "fsl-fslreorient2std",
+  "name": "fsl fslreorient2std",
+  "description": "FSL fslreorient2std (verified arm64 CVMFS build fsl_arm64_6.0.7.24_20261202): reorients a NIfTI volume to match standard MNI152 orientation via 90/180/270-degree axis rotations.",
+  "tool-version": "6.0.7.24 (arm64 CVMFS)",
+  "schema-version": "0.5",
+  "command-line": "fslreorient2std [MATRIX] [INPUT] [OUTPUT]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input NIfTI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output reoriented volume",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "reoriented.nii.gz",
+      "output": true
+    },
+    {
+      "id": "matrix",
+      "name": "Optional output 4x4 matrix (-m)",
+      "type": "String",
+      "value-key": "[MATRIX]",
+      "command-line-flag": "-m",
+      "optional": true,
+      "default-value": "",
+      "output": true
+    }
+  ],
+  "output-files": [
+    { "id": "reoriented", "name": "Reoriented NIfTI volume", "path-template": "[OUTPUT:strip_nii].nii.gz", "kind": "nifti" },
+    { "id": "matrix", "name": "Reorientation affine matrix", "path-template": "[MATRIX]", "kind": "file", "when": { "input": "matrix", "truthy": true } }
+  ]
+}

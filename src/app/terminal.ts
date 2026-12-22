@@ -1,6 +1,10 @@
+import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import type { Pty } from "unkernel";
+import { ShellSession } from "./terminal-session.ts";
+
+export { ShellSession, type TerminalSurface } from "./terminal-session.ts";
 
 export interface ShellTerminalOptions {
   theme?: ITheme;
@@ -10,10 +14,6 @@ export interface ShellTerminalOptions {
   onOutput?: () => void;
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 /**
  * An xterm.js terminal attached to a container shell. Starting a new shell
  * replaces the old one; when the shell exits, Enter starts another.
@@ -21,15 +21,10 @@ function errorText(error: unknown): string {
 export class ShellTerminal {
   readonly terminal: Terminal;
   private readonly fit = new FitAddon();
-  private readonly onOutput: (() => void) | undefined;
-  private pty: Pty | undefined;
-  private generation = 0;
-  private restart: (() => void) | undefined;
-  private starting = false;
-  private pending: string[] = [];
+  private readonly session: ShellSession;
+  private readonly resizeObserver: ResizeObserver;
 
   constructor(element: HTMLElement, options: ShellTerminalOptions = {}) {
-    this.onOutput = options.onOutput;
     this.terminal = new Terminal({
       fontFamily: options.fontFamily ?? "ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: options.fontSize ?? 13,
@@ -39,69 +34,35 @@ export class ShellTerminal {
     this.terminal.loadAddon(this.fit);
     this.terminal.open(element);
     this.fit.fit();
-    new ResizeObserver(() => {
+    this.resizeObserver = new ResizeObserver(() => {
       if (element.offsetWidth && element.offsetHeight) this.fit.fit();
-    }).observe(element);
-    this.terminal.onData((data) => {
-      if (this.pty) void this.pty.write(data);
-      else if (data === "\r") this.restart?.();
     });
-    this.terminal.onResize(({ cols, rows }) => this.pty?.resize(cols, rows));
+    this.resizeObserver.observe(element);
+    this.session = new ShellSession(this.terminal, options.onOutput);
   }
 
   get running(): boolean {
-    return this.pty !== undefined;
+    return this.session.running;
   }
 
-  /** Types text into the shell, as if the user had; into the next shell while one is starting. */
   type(text: string): void {
-    this.terminal.focus();
-    if (this.pty) void this.pty.write(text);
-    else if (this.starting) this.pending.push(text);
+    this.session.type(text);
   }
 
-  /** Starts a shell from `open`, replacing the current one. */
-  async start(label: string, open: (cols: number, rows: number) => Promise<Pty>): Promise<void> {
-    const generation = ++this.generation;
-    const previous = this.pty;
-    this.pty = undefined;
-    previous?.kill("HUP");
-    this.restart = () => void this.start(label, open);
-    this.starting = true;
-    this.pending = [];
-    this.terminal.reset();
-    this.terminal.writeln(`\x1b[2mStarting a shell in ${label}. Your files are in /data.\x1b[0m`);
-    try {
-      const shell = await open(this.terminal.cols, this.terminal.rows);
-      if (generation !== this.generation) {
-        shell.kill("HUP");
-        return;
-      }
-      this.pty = shell;
-      this.starting = false;
-      for (const text of this.pending.splice(0)) void shell.write(text);
-      const decoder = new TextDecoder();
-      await shell.output.pipeTo(new WritableStream({
-        write: (bytes) => {
-          this.terminal.write(decoder.decode(bytes, { stream: true }));
-          this.onOutput?.();
-        },
-      }));
-    } catch (error) {
-      if (generation === this.generation) this.starting = false;
-      if (generation === this.generation) this.terminal.writeln(`\r\n\x1b[31m${errorText(error)}\x1b[0m`);
-    }
-    if (generation === this.generation) {
-      this.pty = undefined;
-      this.terminal.writeln("\r\n\x1b[2m[shell exited · press Enter for a new one]\x1b[0m");
-    }
+  detachForSwitch(statusMessage?: string, expectStart = true): void {
+    this.session.detachForSwitch(statusMessage, expectStart);
   }
 
-  /** Ends the shell and frees the terminal. */
+  failStart(message: string): void {
+    this.session.failStart(message);
+  }
+
+  start(label: string, open: (cols: number, rows: number) => Promise<Pty>): Promise<void> {
+    return this.session.start(label, open);
+  }
+
   dispose(): void {
-    this.generation++;
-    this.pty?.kill("HUP");
-    this.pty = undefined;
-    this.terminal.dispose();
+    this.resizeObserver.disconnect();
+    this.session.dispose();
   }
 }

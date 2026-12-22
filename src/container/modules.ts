@@ -56,8 +56,17 @@ export function resolveModule(name: string, tools: Map<string, Build[]>): Resolv
   }
   if (!version) return { build: builds[0] };
   const same = builds.filter((build) => compareVersions(build.version, version) === 0);
-  const exact = same.find((build) => build.date === date) ?? same[0];
-  if (exact) return { build: exact };
+  const exactDate = date ? same.find((build) => build.date === date) : undefined;
+  if (exactDate) return { build: exactDate };
+  if (same.length > 0) {
+    const chosen = same[0];
+    return date
+      ? {
+          build: chosen,
+          note: `Note: ${name} (${date}) is not in this CVMFS revision, so this page uses ${chosen.id} (${chosen.date}).`,
+        }
+      : { build: chosen };
+  }
   const newer = builds.filter((build) => compareVersions(build.version, version) > 0)
     .sort((a, b) => compareVersions(a.version, b.version) || b.date.localeCompare(a.date));
   const chosen = newer[0] ?? builds[0];
@@ -69,7 +78,7 @@ export function resolveModule(name: string, tools: Map<string, Build[]>): Resolv
 }
 
 /** Programs a tool may list that would shadow the base system's own. */
-export const KEEP = /^(python[0-9.]*|pip[0-9.]*|sh|ash|bash|dash|busybox|env|chroot|module|ml|conda|mamba|micromamba|jupyter.*|ipython[0-9]*|tar|curl|wget|datalad)$/;
+export const KEEP = /^(python[0-9.]*|pip[0-9.]*|sh|ash|bash|dash|busybox|env|chroot|module|ml|conda|mamba|micromamba|jupyter.*|ipython[0-9]*|tar|curl|wget|datalad|git)$/;
 
 /** Variables from the calling environment that would break a container's own programs. */
 export const UNSET = ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_LIBRARY_PATH", "LD_PRELOAD", "CONDA_PREFIX",
@@ -88,9 +97,10 @@ const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 function containerWrapper(build: string, root: string): string {
   return `#!/bin/sh
 # Runs a command from ${build}, loaded with \`module load\`, in its own container.
-exec /bin/env ${UNSET.map((name) => `-u ${name}`).join(" ")} \\
+PATH="$PATH:/usr/sbin:/sbin"
+exec env ${UNSET.map((name) => `-u ${name}`).join(" ")} \\
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
-  /bin/chroot ${root} /.singularity.d/actions/exec /bin/sh -c 'cd "$1" 2>/dev/null || cd /data; shift; exec "$@"' sh "$PWD" "\${0##*/}" "$@"
+  chroot ${root} /.singularity.d/actions/exec /bin/sh -c 'cd "$1" 2>/dev/null || cd /data; shift; exec "$@"' sh "$PWD" "\${0##*/}" "$@"
 `;
 }
 
@@ -102,7 +112,7 @@ function wasmWrapper(build: string): string {
 name=\${0##*/}
 if [ "\${NEURODESK_NO_WASM:-0}" != 1 ]; then
   manifest=/data/.wasm-outputs-$$
-  _wasm "$name" "$manifest" "$@"
+  /run/kw/bin/_wasm "$name" "$manifest" "$@"
   status=$?
   if [ "$status" != ${WASM_UNSUPPORTED} ]; then
     if [ -f "$manifest" ]; then
@@ -117,9 +127,12 @@ exec ${MODULES}/${build}/bin/"$name" "$@"
 }
 
 const INIT = `# The Modules shell's start-up file (ENV): Lmod's module and ml as shell functions.
-module() { eval "$(_module module "$@")"; }
-ml() { eval "$(_module ml "$@")"; }
-printf '\\033[2mmodule avail lists the tools, module load niimath fsl loads them (ml for short). Files are in /data.\\033[0m\\n'
+module() { eval "$(/run/kw/bin/_module module "$@")"; }
+ml() { eval "$(/run/kw/bin/_module ml "$@")"; }
+if [ -d /run/nd/bin ]; then
+  case ":$PATH:" in *:/run/nd/bin:*) ;; *) export PATH="/run/nd/bin:$PATH" ;; esac
+fi
+case "$-" in *i*) printf '\\033[2mmodule avail lists the tools, module load niimath fsl loads them (ml for short). Files are in /data.\\033[0m\\n' ;; esac
 `;
 
 export interface ModuleInfo {
@@ -144,8 +157,8 @@ interface Loaded {
 
 interface Wrappers {
   commands: string[];
-  /** The WebAssembly build for this build's version, if there is one. */
-  wasm?: WasmTool;
+  /** WebAssembly builds for this build's version, if any. */
+  wasm?: { commands: string[]; packages: string[] };
 }
 
 /** What one `_module` call prints for the user and gives the shell to eval. */
@@ -213,11 +226,14 @@ export class ModuleSystem {
     return this.installed;
   }
 
-  /** An interactive shell (busybox ash) in the base system, in /data, with `module` and `ml`. */
-  async shell(cols: number, rows: number): Promise<Pty> {
+  /** An interactive shell (busybox ash) in the base system, in /data (or /data/<cwd>), with `module` and `ml`. */
+  async shell(cols: number, rows: number, cwd = ""): Promise<Pty> {
     await this.install();
-    return this.runtime.systemShell(cols, rows, 'cd /data; export PS1="$1"; exec /bin/sh -i', [
+    const clean = cwd.replace(/^\/+|\/+$/g, "");
+    const targetDir = clean ? `/data/${clean}` : "/data";
+    return this.runtime.systemShell(cols, rows, 'cd "$2" 2>/dev/null || cd /data; export PS1="$1"; exec /bin/sh -i', [
       "\\[\\e[35m\\]modules\\[\\e[0m\\]:\\w\\$ ",
+      targetDir,
     ], { HOME: "/data", ENV: `${MODULES}/init.sh` });
   }
 
@@ -328,10 +344,22 @@ export class ModuleSystem {
     say: (text: string) => Promise<void>): Promise<void> {
     const { build, note } = resolveModule(name, await this.tools());
     const moduleName = `${build.tool}/${build.version}`;
+    const caller = ctx.env._ND_CALLER?.trim();
+    if (caller && caller === build.id) {
+      if (note) reply.say(note);
+      reply.say(`${moduleName} is already the active container for this notebook.`);
+      return;
+    }
     const previous = loaded.findIndex((entry) => entry.name.split("/")[0] === build.tool);
-    if (previous >= 0 && loaded[previous].build === build.id) return;
+    if (previous >= 0 && loaded[previous].build === build.id) {
+      if (note) reply.say(note);
+      return;
+    }
     if (!this.wrappers.has(build.id)) await say(`\x1b[2mPreparing ${moduleName} (${build.id}) from CVMFS…\x1b[0m\n`);
     const wrappers = await this.prepare(build);
+    if (caller) {
+      await this.bindForCaller(caller, build.id);
+    }
     if (note) reply.say(note);
     const runner = wrappers.wasm && ctx.env.NEURODESK_NO_WASM !== "1" ? "wasm" : "container";
     const entry: Loaded = { name: moduleName, build: build.id, runner };
@@ -344,11 +372,37 @@ export class ModuleSystem {
     if (runner === "wasm") {
       const fast = wrappers.wasm!.commands;
       reply.say(`Loaded ${moduleName} (wasm): ${fast.join(", ")} ${fast.length === 1 ? "runs" : "run"} as WebAssembly on this page `
-        + `(${wrappers.wasm!.package}), or in the container ${build.id} for what that build cannot do. `
+        + `(${wrappers.wasm!.packages.join(", ")}), or in the container ${build.id} for what that build cannot do. `
         + `NEURODESK_NO_WASM=1 uses the container.`);
     } else {
       const why = wrappers.wasm ? " (NEURODESK_NO_WASM=1, so not WebAssembly)" : "";
       reply.say(`Loaded ${moduleName}: ${count} run in the container ${build.id}${why}.`);
+    }
+  }
+
+  /**
+   * Makes `/run/modules` (and optionally a loaded build's root) visible at identical
+   * paths inside a caller container chroot so container notebooks can invoke `ml`/`module`.
+   */
+  async bindForCaller(callerBuild: string, targetBuild?: string): Promise<void> {
+    await this.install();
+    const callerRoot = await this.runtime.prepare(callerBuild);
+    const targetRoot = targetBuild && targetBuild !== callerBuild
+      ? await this.runtime.prepare(targetBuild)
+      : "";
+    const result = await this.runtime.system(`
+      caller=$1 target=$2
+      mod_dest="$caller${MODULES}"
+      mkdir -p "$mod_dest"
+      grep -qs " $mod_dest " /proc/mounts || mount --rbind ${MODULES} "$mod_dest"
+      if [ -n "$target" ]; then
+        dest="$caller$target"
+        mkdir -p "$dest"
+        grep -qs " $dest " /proc/mounts || mount --rbind "$target" "$dest"
+      fi
+    `, [callerRoot, targetRoot]);
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `Could not expose module ${targetBuild ?? ""} inside ${callerBuild}`);
     }
   }
 
@@ -359,8 +413,11 @@ export class ModuleSystem {
       wrappers = (async () => {
         const [root, listed] = await Promise.all([this.runtime.prepare(build.id), this.runtime.commands(build.id)]);
         const commands = listed.filter((command) => !KEEP.test(command));
-        const wasm = this.wasm.find((tool) => tool.tool === build.tool && compareVersions(tool.version, build.version) === 0);
-        const fast = wasm ? wasm.commands.filter((command) => commands.includes(command)) : [];
+        const matchedWasm = this.wasm.filter((tool) => tool.tool === build.tool && compareVersions(tool.version, build.version) === 0);
+        const fast = [...new Set(matchedWasm.flatMap((tool) => tool.commands.filter((command) => commands.includes(command))))];
+        const fastPackages = [...new Set(matchedWasm
+          .filter((tool) => tool.commands.some((command) => commands.includes(command)))
+          .map((tool) => tool.package))];
         const result = await this.runtime.system(`
           dir=$1/$2 run=$3 wasm=$4; shift 4
           mkdir -p "$dir/bin" "$dir/wasm"
@@ -375,7 +432,7 @@ export class ModuleSystem {
         `, [MODULES, build.id, containerWrapper(build.id, root),
           wasmWrapper(build.id), ...commands, "--", ...fast]);
         if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build.id}`);
-        return { commands, wasm: fast.length ? wasm : undefined };
+        return { commands, wasm: fast.length ? { commands: fast, packages: fastPackages } : undefined };
       })();
       wrappers.catch(() => this.wrappers.delete(build.id));
       this.wrappers.set(build.id, wrappers);
@@ -444,13 +501,16 @@ export class ModuleSystem {
       if (version) {
         const { build, note } = resolveModule(name, tools);
         const commands = (await this.runtime.commands(build.id)).filter((command) => !KEEP.test(command));
-        const wasm = this.wasm.find((entry) => entry.tool === build.tool && compareVersions(entry.version, build.version) === 0);
+        const matchedWasm = this.wasm.filter((entry) => entry.tool === build.tool && compareVersions(entry.version, build.version) === 0);
         reply.say(`\n${rule}\n  ${build.tool}: ${build.tool}/${build.version}\n${rule}`);
         if (note) reply.say(`    ${note}`);
         const description = this.options.info?.(build.tool)?.description?.replace(/\s+/g, " ").trim();
         if (description) reply.say(`    Description:\n      ${wrap(description, 70).join("\n      ")}`);
         reply.say(`\n    Container: ${build.id} (built ${build.date})`);
-        if (wasm) reply.say(`    WebAssembly: ${wasm.commands.join(", ")} from ${wasm.package}`);
+        if (matchedWasm.length) {
+          const summary = matchedWasm.map((entry) => `${entry.commands.join(", ")} from ${entry.package}`).join("; ");
+          reply.say(`    WebAssembly: ${summary}`);
+        }
         reply.say(`    Commands (${commands.length}):\n      ${wrap(commands.join(" "), 70).join("\n      ")}`);
         reply.say("\n    This module can be loaded directly: module load " + `${build.tool}/${build.version}\n`);
         continue;
@@ -469,14 +529,15 @@ export class ModuleSystem {
   }
 
   private async show(name: string, reply: Reply): Promise<void> {
-    const { build } = resolveModule(name, await this.tools());
+    const { build, note } = resolveModule(name, await this.tools());
     const wrappers = await this.prepare(build);
+    if (note) reply.say(note);
     reply.say(`${MODULES}/${build.id}:`);
     reply.say(`  container   ${build.id} (built ${build.date}), run like transparent-singularity:`);
     reply.say(`              chroot /run/containers/${build.id}/root /.singularity.d/actions/exec <command> "$@"`);
     reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/bin")   ${wrappers.commands.length} commands`);
     if (wrappers.wasm) {
-      reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/wasm")  ${wrappers.wasm.commands.join(", ")} as WebAssembly (${wrappers.wasm.package})`);
+      reply.say(`  prepend_path("PATH", "${MODULES}/${build.id}/wasm")  ${wrappers.wasm.commands.join(", ")} as WebAssembly (${wrappers.wasm.packages.join(", ")})`);
     }
   }
 }

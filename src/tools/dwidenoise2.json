@@ -1,0 +1,60 @@
+{
+  "id": "dwidenoise2",
+  "name": "dwidenoise2",
+  "description": "MP-PCA diffusion MRI denoising (verified arm64 CVMFS build dwidenoise2_arm64_1.0.0_20261012): removes thermal noise from 4D DWI volumes and optionally outputs the estimated noise map.",
+  "tool-version": "1.0.0 (arm64 CVMFS)",
+  "schema-version": "0.5",
+  "command-line": "dwidenoise2 [EXTENT] [MASK] [NOISE] [INPUT] [OUTPUT]",
+  "container-image": { "type": "neurodesk", "image": "dwidenoise2" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 4D DWI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output denoised DWI volume",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "dwi_denoised.nii.gz",
+      "output": true
+    },
+    {
+      "id": "extent",
+      "name": "Sliding window extent (-extent)",
+      "description": "Odd integer patch size in voxels (e.g. 5 for 5x5x5).",
+      "type": "Number",
+      "value-key": "[EXTENT]",
+      "command-line-flag": "-extent",
+      "optional": true,
+      "default-value": 5,
+      "value-choices": [3, 5, 7, 9]
+    },
+    {
+      "id": "mask",
+      "name": "Optional brain mask (-mask)",
+      "type": "File",
+      "value-key": "[MASK]",
+      "command-line-flag": "-mask",
+      "optional": true,
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "noise",
+      "name": "Optional output noise map (-noise)",
+      "type": "String",
+      "value-key": "[NOISE]",
+      "command-line-flag": "-noise",
+      "optional": true,
+      "default-value": "",
+      "output": true
+    }
+  ],
+  "output-files": [
+    { "id": "denoised", "name": "Denoised 4D DWI", "path-template": "[OUTPUT]", "kind": "nifti" },
+    { "id": "noise_map", "name": "Estimated noise map", "path-template": "[NOISE]", "kind": "nifti", "when": { "input": "noise", "truthy": true } }
+  ]
+}

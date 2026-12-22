@@ -15,6 +15,8 @@
 
 import ast
 import base64
+import builtins
+import getpass
 import io
 import json
 import os
@@ -36,7 +38,13 @@ replies = os.fdopen(os.dup(1), "w", encoding="utf-8")
 devnull = os.open(os.devnull, os.O_RDONLY)
 os.dup2(devnull, 0)
 lock = threading.Lock()
-current = {"id": None, "quiet": False}
+input_lock = threading.Lock()
+input_seq = 0
+current = {"id": None, "quiet": False, "allow_stdin": False}
+
+
+class StdinNotImplementedError(NotImplementedError):
+    """Raised when input()/getpass() is called while allow_stdin is False."""
 
 
 def plain(data):
@@ -104,6 +112,63 @@ def drain():
         os.write(fd, SYNC.encode())
     for name in ("stdout", "stderr"):
         synced[name].wait(5)
+
+
+def _request_input(prompt="", password=False):
+    """Requests interactive stdin from the Jupyter frontend over the JSON-lines protocol."""
+    global input_seq
+    if not current.get("allow_stdin") or current.get("id") is None:
+        raise StdinNotImplementedError(
+            "input() was called, but this frontend does not support input requests."
+        )
+    with input_lock:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        drain()
+        input_seq += 1
+        req_id = "%s:%s" % (current["id"], input_seq)
+        send({
+            "type": "input_request",
+            "request_id": req_id,
+            "prompt": "" if prompt is None else str(prompt),
+            "password": bool(password),
+        })
+        while True:
+            line = requests.readline()
+            if not line:
+                raise EOFError("EOF when reading a line")
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(msg, dict) or msg.get("type") != "input_reply":
+                continue
+            if msg.get("request_id") != req_id:
+                continue
+            if msg.get("cancelled"):
+                raise KeyboardInterrupt()
+            if msg.get("eof"):
+                raise EOFError("EOF when reading a line")
+            value = msg.get("value", "")
+            if not isinstance(value, str):
+                value = str(value)
+            if value.endswith("\r\n"):
+                value = value[:-2]
+            elif value.endswith("\n"):
+                value = value[:-1]
+            return value
+
+
+def _kernel_input(prompt=None):
+    return _request_input("" if prompt is None else str(prompt), password=False)
+
+
+def _kernel_getpass(prompt="Password: ", stream=None):
+    return _request_input("" if prompt is None else str(prompt), password=True)
+
+
+builtins.input = _kernel_input
+getpass.getpass = _kernel_getpass
 
 
 def mime_bundle(value):
@@ -370,6 +435,325 @@ def start_ipython():
     return shell_
 
 
+def _token_bounds(code, cursor_pos):
+    pos = max(0, min(int(cursor_pos), len(code)))
+    start = pos
+    while start > 0 and (code[start - 1].isalnum() or code[start - 1] in "_."):
+        start -= 1
+    return start, pos, code[start:pos]
+
+
+_TYPE_MRO_DESC = type.__dict__["__mro__"]
+_TYPE_DICT_DESC = type.__dict__["__dict__"]
+_TYPE_NAME_DESC = type.__dict__["__name__"]
+
+
+def _is_any_type(t, candidates):
+    """Identity-only type check (never calls metaclass __eq__)."""
+    for c in candidates:
+        if t is c:
+            return True
+    return False
+
+
+def _safe_mro(cls):
+    """Reads CPython's native tp_mro without invoking metaclass __mro__ or __getattribute__ hooks."""
+    try:
+        mro = _TYPE_MRO_DESC.__get__(cls, type)
+        return mro if type(mro) is tuple else ()
+    except Exception:
+        return ()
+
+
+def _safe_class_dict(cls):
+    """Reads CPython's native class __dict__ without invoking metaclass __dict__ or __getattribute__ hooks."""
+    try:
+        return _TYPE_DICT_DESC.__get__(cls, type)
+    except Exception:
+        return {}
+
+
+def _safe_type_name(cls):
+    """Reads CPython's native tp_name without invoking metaclass __name__ or __getattribute__ hooks."""
+    try:
+        name = _TYPE_NAME_DESC.__get__(cls, type)
+        return name if type(name) is str else "object"
+    except Exception:
+        return "object"
+
+
+def _is_type_obj(obj):
+    """True if obj is a type/class using identity checks on native tp_mro (never invokes __class__, __eq__, or __instancecheck__)."""
+    for base in _safe_mro(type(obj)):
+        if base is type:
+            return True
+    return False
+
+
+def _static_instance_dict(obj):
+    """Returns an object's instance __dict__ only via CPython's native getset descriptor (never invokes @property __dict__ or __class__)."""
+    import types as _types
+    obj_type = type(obj)
+    if obj_type is _types.ModuleType:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+            return d if type(d) is dict else None
+        except Exception:
+            return None
+    if _is_type_obj(obj):
+        return None
+    for base in _safe_mro(obj_type):
+        base_dict = _safe_class_dict(base)
+        if "__dict__" in base_dict:
+            desc = base_dict["__dict__"]
+            if type(desc) is _types.GetSetDescriptorType:
+                try:
+                    d = desc.__get__(obj, obj_type)
+                    return d if type(d) is dict else None
+                except Exception:
+                    return None
+            return None
+    return None
+
+
+def _is_data_descriptor(val):
+    """True if val overrides instance/class dicts on read: defines __get__ AND (__set__ or __delete__) in its native MRO."""
+    has_get = False
+    has_mut = False
+    for base in _safe_mro(type(val)):
+        d = _safe_class_dict(base)
+        if "__get__" in d:
+            has_get = True
+        if "__set__" in d or "__delete__" in d:
+            has_mut = True
+        if has_get and has_mut:
+            return True
+    return False
+
+
+def _static_getattr(obj, attr):
+    """Resolves `attr` strictly via native __dict__ and native tp_mro descriptors with Python data-descriptor precedence."""
+    if _is_type_obj(obj):
+        meta_val, meta_found = None, False
+        for base in _safe_mro(type(obj)):
+            d = _safe_class_dict(base)
+            if attr in d:
+                meta_val, meta_found = d[attr], True
+                break
+        if meta_found and _is_data_descriptor(meta_val):
+            return meta_val, True
+        for base in _safe_mro(obj):
+            d = _safe_class_dict(base)
+            if attr in d:
+                return d[attr], True
+        if meta_found:
+            return meta_val, True
+        return None, False
+    cls_val, cls_found = None, False
+    for base in _safe_mro(type(obj)):
+        d = _safe_class_dict(base)
+        if attr in d:
+            cls_val, cls_found = d[attr], True
+            break
+    if cls_found and _is_data_descriptor(cls_val):
+        return cls_val, True
+    inst_dict = _static_instance_dict(obj)
+    if inst_dict is not None and attr in inst_dict:
+        return inst_dict[attr], True
+    if cls_found:
+        return cls_val, True
+    return None, False
+
+
+def _static_lookup(token):
+    """Walks namespace/builtins using _static_getattr (zero descriptor or metaclass hook execution)."""
+    import builtins as _builtins
+    parts = [p for p in token.split(".") if p]
+    if not parts:
+        return None, False
+    if parts[0] in namespace:
+        obj = namespace[parts[0]]
+    elif parts[0] in _builtins.__dict__:
+        obj = _builtins.__dict__[parts[0]]
+    else:
+        return None, False
+    for attr in parts[1:]:
+        obj, found = _static_getattr(obj, attr)
+        if not found:
+            return None, False
+    return obj, True
+
+
+def _static_attr_names(obj):
+    """Collects attribute names from native __dict__ and native class MRO without invoking descriptors, __class__, __eq__, or __dir__."""
+    names = set()
+    inst_dict = _static_instance_dict(obj)
+    if inst_dict is not None:
+        names.update(k for k in inst_dict.keys() if type(k) is str)
+    cls = obj if _is_type_obj(obj) else type(obj)
+    for base in _safe_mro(cls):
+        try:
+            for k in _safe_class_dict(base).keys():
+                if type(k) is str:
+                    names.add(k)
+        except Exception:
+            pass
+    return names
+
+
+def _static_doc(obj):
+    """Extracts a docstring string without invoking custom __doc__, __class__, or __eq__ descriptors."""
+    import inspect as _inspect
+    import types as _types
+    raw = None
+    obj_type = type(obj)
+    if obj_type is _types.MethodType:
+        fn = getattr(obj, "__func__", None)
+        if _is_any_type(type(fn), (_types.FunctionType, _types.BuiltinFunctionType)):
+            raw = fn.__doc__
+    elif _is_any_type(obj_type, (_types.FunctionType, _types.BuiltinFunctionType, _types.BuiltinMethodType, _types.ModuleType)):
+        raw = obj.__doc__
+    elif _is_type_obj(obj):
+        cand = _safe_class_dict(obj).get("__doc__")
+        if type(cand) is str:
+            raw = cand
+    else:
+        inst_dict = _static_instance_dict(obj)
+        if inst_dict is not None and type(inst_dict.get("__doc__")) is str:
+            raw = inst_dict["__doc__"]
+        else:
+            for base in _safe_mro(obj_type):
+                cand = _safe_class_dict(base).get("__doc__")
+                if cand is not None:
+                    if type(cand) is str:
+                        raw = cand
+                    break
+    return _inspect.cleandoc(raw) if type(raw) is str and raw.strip() else None
+
+
+def _format_default_safe(val):
+    """Formats a default argument without calling user __repr__, __str__, __eq__, or metaclass __name__."""
+    t = type(val)
+    if _is_any_type(t, (int, float, bool, str, bytes, type(None))):
+        return repr(val)
+    return f"<{_safe_type_name(t)}>"
+
+
+def _format_signature_safe(sig):
+    """Formats an inspect.Signature without invoking __repr__ on user default/annotation objects."""
+    import inspect as _inspect
+    parts = []
+    pos_only = False
+    kw_only_started = False
+    for param in sig.parameters.values():
+        kind = param.kind
+        if kind == _inspect.Parameter.POSITIONAL_ONLY:
+            pos_only = True
+        elif pos_only:
+            parts.append("/")
+            pos_only = False
+        if kind == _inspect.Parameter.KEYWORD_ONLY and not kw_only_started:
+            parts.append("*")
+            kw_only_started = True
+        if kind == _inspect.Parameter.VAR_POSITIONAL:
+            kw_only_started = True
+            parts.append(f"*{param.name}")
+        elif kind == _inspect.Parameter.VAR_KEYWORD:
+            parts.append(f"**{param.name}")
+        else:
+            item = param.name
+            if param.default is not _inspect.Parameter.empty:
+                item += f"={_format_default_safe(param.default)}"
+            parts.append(item)
+    if pos_only:
+        parts.append("/")
+    return f"({', '.join(parts)})"
+
+
+def complete_code(code, cursor_pos):
+    import builtins as _builtins
+    import keyword as _keyword
+    start, pos, token = _token_bounds(code, cursor_pos)
+    if not token:
+        return {"matches": [], "cursor_start": pos, "cursor_end": pos}
+    if "." in token:
+        head, _, prefix = token.rpartition(".")
+        obj, found = _static_lookup(head)
+        if not found:
+            return {"matches": [], "cursor_start": start, "cursor_end": pos}
+        candidates = _static_attr_names(obj)
+        show_private = prefix.startswith("_")
+        matches = sorted(
+            f"{head}.{name}"
+            for name in candidates
+            if name.startswith(prefix) and (show_private or not name.startswith("_"))
+        )[:100]
+        return {"matches": matches, "cursor_start": start, "cursor_end": pos}
+    candidates = set(k for k in namespace.keys() if isinstance(k, str))
+    candidates.update(k for k in _builtins.__dict__.keys() if isinstance(k, str))
+    candidates.update(_keyword.kwlist)
+    show_private = token.startswith("_")
+    matches = sorted(
+        name for name in candidates
+        if name.startswith(token) and (show_private or not name.startswith("_"))
+    )[:100]
+    return {"matches": matches, "cursor_start": start, "cursor_end": pos}
+
+
+def inspect_code(code, cursor_pos, detail_level=0):
+    import inspect as _inspect
+    import types as _types
+    _, _, token = _token_bounds(code, cursor_pos)
+    token = token.strip(".")
+    if not token:
+        return {"found": False, "data": {}}
+    obj, found = _static_lookup(token)
+    if not found:
+        return {"found": False, "data": {}}
+    lines = []
+    # Only compute inspect.signature (with follow_wrapped=False) for exact native function/builtin/method
+    # objects so metaclass/descriptor/wrapped traps are never invoked.
+    obj_type = type(obj)
+    sig_target = None
+    sig_holder = None
+    if _is_any_type(obj_type, (_types.FunctionType, _types.BuiltinFunctionType, _types.BuiltinMethodType)):
+        sig_target = obj
+        sig_holder = obj
+    elif obj_type is _types.MethodType:
+        fn = _types.MethodType.__func__.__get__(obj, _types.MethodType)
+        if type(fn) is _types.FunctionType:
+            sig_target = obj
+            sig_holder = fn
+    if sig_target is not None:
+        raw_sig, has_sig = _static_getattr(sig_holder, "__signature__")
+        if not has_sig or raw_sig is None or type(raw_sig) is _inspect.Signature:
+            try:
+                sig = _inspect.signature(sig_target, follow_wrapped=False)
+                lines.append(f"Signature: {token}{_format_signature_safe(sig)}")
+            except Exception:
+                lines.append(f"Type: {_safe_type_name(obj_type)}")
+        else:
+            lines.append(f"Type: {_safe_type_name(obj_type)}")
+    else:
+        lines.append(f"Type: {_safe_type_name(obj_type)}")
+    try:
+        doc = _static_doc(obj)
+    except Exception:
+        doc = None
+    if doc:
+        lines.append("")
+        lines.append(doc)
+    if detail_level and detail_level > 0 and _is_any_type(obj_type, (_types.FunctionType, _types.ModuleType)):
+        try:
+            src_file = _inspect.getsourcefile(obj)
+            if src_file:
+                lines.append("")
+                lines.append(f"File: {src_file}")
+        except Exception:
+            pass
+    return {"found": True, "data": {"text/plain": "\n".join(lines)}}
+
+
 ipython = start_ipython()
 if len(sys.argv) > 1 and sys.argv[1]:
     exec(compile(sys.argv[1], "<prelude>", "exec"), globals())
@@ -377,12 +761,44 @@ send({"type": "ready", "python": sys.version.split()[0], "executable": sys.execu
       "ipython": ipython is not None})
 while True:
     try:
+        current["id"] = None
+        current["allow_stdin"] = False
         line = requests.readline()
         if not line:
             break
-        request = json.loads(line)
+        try:
+            request = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(request, dict):
+            continue
+        req_type = request.get("type", "execute")
+        if req_type == "input_reply":
+            # Drop any late or stray input_reply arriving after a cell finished or interrupted.
+            continue
+        if "id" not in request:
+            continue
         current["id"] = request["id"]
+        if req_type == "complete":
+            cursor_pos = request.get("cursor_pos", 0)
+            try:
+                res = complete_code(request.get("code", ""), cursor_pos)
+            except BaseException:
+                pos = max(0, int(cursor_pos or 0))
+                res = {"matches": [], "cursor_start": pos, "cursor_end": pos}
+            send({"type": "complete_reply", **res})
+            current["id"] = None
+            continue
+        if req_type == "inspect":
+            try:
+                res = inspect_code(request.get("code", ""), request.get("cursor_pos", 0), request.get("detail_level", 0))
+            except BaseException:
+                res = {"found": False, "data": {}}
+            send({"type": "inspect_reply", **res})
+            current["id"] = None
+            continue
         status = "ok"
+        current["allow_stdin"] = bool(request.get("allow_stdin", False))
         try:
             execute(request["code"])
         except KeyboardInterrupt:
@@ -396,6 +812,8 @@ while True:
                 send({"type": "error", "ename": "SystemExit", "evalue": str(error.code), "traceback": []})
             else:
                 report(error)
+        finally:
+            current["allow_stdin"] = False
         try:
             flush_figures()
         except Exception:
@@ -404,7 +822,10 @@ while True:
         sys.stderr.flush()
         drain()
         send({"type": "done", "status": status})
+        current["id"] = None
     except KeyboardInterrupt:
-        # An interrupt between cells.
+        # An interrupt between cells or before a request finished.
+        current["allow_stdin"] = False
         if current["id"] is not None:
             send({"type": "done", "status": "error"})
+            current["id"] = None

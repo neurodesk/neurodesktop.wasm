@@ -1,0 +1,73 @@
+{
+  "lmlite": {
+    "version": "0.17.0",
+    "license": "Apache-2.0",
+    "filename": "lmlite-0.17.0-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/3d/eb/b39dc7e27738a86230bab1d06c1967370a2b5d70c9e6923601433e099d17/lmlite-0.17.0-py3-none-any.whl",
+    "sha256": "79f502b43d64cb5302c7600cf6b5c54027d120d342ebf26e30077f3322c1b8e2",
+    "bytes": 128678
+  },
+  "pyodideWheels": [
+    {
+      "name": "nibabel",
+      "version": "5.5.0",
+      "license": "MIT",
+      "filename": "nibabel-5.5.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/96/6e/f1702e042fa5ab28cfb5822578afd320ed0cf9f25959cb778be865e3a819/nibabel-5.5.0-py3-none-any.whl",
+      "sha256": "2be7f9a33750a1af7983d5d067bac96cde4e954ea509a6a8ecd2a16d7a8f4c03",
+      "md5": "684d0dceb550ff63dca10516343d5bfe",
+      "bytes": 3308048,
+      "requiresPython": ">=3.10"
+    }
+  ],
+  "transformersVersion": "4.3.2",
+  "onnxruntimeWebVersion": "1.31.0-dev.20260914-8d85527a0",
+  "safariSharedMemoryPatch": {
+    "target": "new WebAssembly.Memory({initial:256,maximum:65536,shared:!0})",
+    "replacement": "(()=>{for(const m of[65536,32768,16384,8192]){try{return new WebAssembly.Memory({initial:256,maximum:m,shared:!0})}catch(e){if(m===8192)throw e}}})()"
+  },
+  "vendorFiles": [
+    {
+      "name": "transformers.min.js",
+      "url": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js",
+      "sha256": "8b5a3171f8876bab2b1820a7d65eb87628e3d30bb5ea85b9dd398e76eb34decb",
+      "bytes": 587917
+    },
+    {
+      "name": "ort.webgpu.min.mjs",
+      "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort.webgpu.min.mjs",
+      "sha256": "5dd65363be87d182ce0617665489cab4b78359cea9f04d813b2a423c9be651a1",
+      "bytes": 66543
+    },
+    {
+      "name": "ort-wasm-simd-threaded.asyncify.mjs",
+      "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort-wasm-simd-threaded.asyncify.mjs",
+      "sha256": "0966b6105cd936744498aa60df7a22cbd47af3374dbc64a9ab561c08a71e3611",
+      "bytes": 53057,
+      "patchSafariMemory": true,
+      "patchedSha256": "45516e26770f808ea045bbb8122e30b9b7408da1ab2310a605eacdec75e6e017",
+      "patchedBytes": 53145
+    },
+    {
+      "name": "ort-wasm-simd-threaded.asyncify.wasm",
+      "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort-wasm-simd-threaded.asyncify.wasm",
+      "sha256": "49871f5a4409519797e127440868a6d1923339d9185907f301a5b2a1d90af082",
+      "bytes": 26861777
+    },
+    {
+      "name": "ort-wasm-simd-threaded.mjs",
+      "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort-wasm-simd-threaded.mjs",
+      "sha256": "c57ca56328877353a575e51bbca6f18450027d6c9bf2307a2cb2c41363b4de9f",
+      "bytes": 24381,
+      "patchSafariMemory": true,
+      "patchedSha256": "0fe9fe3f906f0d5d1efdf57972aa64355e6e601c114bf91c7bdd54e199ee9521",
+      "patchedBytes": 24469
+    },
+    {
+      "name": "ort-wasm-simd-threaded.wasm",
+      "url": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort-wasm-simd-threaded.wasm",
+      "sha256": "06ba057753da3847e4c24f02d91ab133455b0817c69a44993a9a53a2146df9e3",
+      "bytes": 14264838
+    }
+  ]
+}

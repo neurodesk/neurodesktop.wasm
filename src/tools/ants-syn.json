@@ -1,0 +1,56 @@
+{
+  "id": "ants-syn",
+  "name": "ants SyNQuick",
+  "description": "ANTs antsRegistrationSyNQuick.sh: rigid, affine, or SyN nonlinear registration between fixed and moving 3D volumes.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "antsRegistrationSyNQuick.sh -d 3 -f [FIXED] -m [MOVING] -o [OUT_PREFIX] -t [TRANSFORM] -n [THREADS]",
+  "container-image": { "type": "neurodesk", "image": "ants" },
+  "inputs": [
+    {
+      "id": "fixed",
+      "name": "Fixed reference volume (-f)",
+      "type": "File",
+      "value-key": "[FIXED]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "moving",
+      "name": "Moving source volume (-m)",
+      "type": "File",
+      "value-key": "[MOVING]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "out_prefix",
+      "name": "Output filename prefix (-o)",
+      "description": "Writes <prefix>Warped.nii.gz and <prefix>0GenericAffine.mat.",
+      "type": "String",
+      "value-key": "[OUT_PREFIX]",
+      "default-value": "ants_reg_",
+      "output": true
+    },
+    {
+      "id": "transform",
+      "name": "Transform type (-t)",
+      "description": "r = rigid, a = rigid + affine (recommended in browser), s = SyN nonlinear.",
+      "type": "String",
+      "value-key": "[TRANSFORM]",
+      "default-value": "a",
+      "value-choices": ["r", "a", "s"]
+    },
+    {
+      "id": "threads",
+      "name": "CPU threads (-n)",
+      "type": "Number",
+      "value-key": "[THREADS]",
+      "default-value": 2,
+      "value-choices": [1, 2, 4]
+    }
+  ],
+  "output-files": [
+    { "id": "warped", "name": "Warped moving image", "path-template": "[OUT_PREFIX]Warped.nii.gz", "kind": "nifti" },
+    { "id": "affine", "name": "Affine transform", "path-template": "[OUT_PREFIX]0GenericAffine.mat", "kind": "file" },
+    { "id": "warp", "name": "Nonlinear warp field", "path-template": "[OUT_PREFIX]1Warp.nii.gz", "kind": "nifti", "when": { "input": "transform", "equals": "s" } }
+  ]
+}

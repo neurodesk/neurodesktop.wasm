@@ -1,0 +1,71 @@
+{
+  "id": "fsl-mcflirt",
+  "name": "fsl mcflirt",
+  "description": "FSL MCFLIRT: 4D fMRI rigid-body motion correction (6-DOF realignment) with optional motion parameters (.par).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "mcflirt -in [INPUT] -out [OUT_BASE] [COST] [STAGES] [PLOTS]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 4D BOLD image",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "out_base",
+      "name": "Output path / basename",
+      "type": "String",
+      "value-key": "[OUT_BASE]",
+      "default-value": "bold_mcf",
+      "output": true
+    },
+    {
+      "id": "cost",
+      "name": "Cost function",
+      "type": "String",
+      "value-key": "[COST]",
+      "command-line-flag": "-cost",
+      "optional": true,
+      "default-value": "normcorr",
+      "value-choices": ["normcorr", "mutualinfo", "woods", "corratio", "normmi", "leastsquares"]
+    },
+    {
+      "id": "stages",
+      "name": "Search stages (1-4)",
+      "description": "3 = fast standard realignment; 4 = sinc final interpolation (slower).",
+      "type": "Number",
+      "value-key": "[STAGES]",
+      "command-line-flag": "-stages",
+      "optional": true,
+      "default-value": 3,
+      "value-choices": [1, 2, 3, 4]
+    },
+    {
+      "id": "plots",
+      "name": "Save 6-DOF motion parameters (.par)",
+      "type": "Flag",
+      "value-key": "[PLOTS]",
+      "command-line-flag": "-plots",
+      "optional": true,
+      "default-value": true
+    }
+  ],
+  "output-files": [
+    {
+      "id": "realigned",
+      "name": "Motion-corrected 4D image",
+      "path-template": "[OUT_BASE:strip_nii].nii.gz",
+      "kind": "nifti"
+    },
+    {
+      "id": "motion_par",
+      "name": "6-DOF motion parameters (.par)",
+      "path-template": "[OUT_BASE:strip_nii].par",
+      "kind": "file",
+      "when": { "input": "plots", "truthy": true }
+    }
+  ]
+}

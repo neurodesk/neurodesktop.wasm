@@ -1,0 +1,59 @@
+{
+  "id": "synthstrip",
+  "name": "synthstrip mri_synthstrip",
+  "description": "FreeSurfer SynthStrip (verified arm64 CVMFS build synthstrip_arm64_8.2.0_20261014): deep-learning skull-stripping across T1w, T2w, FLAIR, and CT volumes.",
+  "tool-version": "8.2.0 (arm64 CVMFS)",
+  "schema-version": "0.5",
+  "command-line": "mri_synthstrip -i [INPUT] -o [OUTPUT] [MASK] [BORDER] [NO_CSF]",
+  "container-image": { "type": "neurodesk", "image": "synthstrip" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input MRI/CT volume (-i)",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output skull-stripped brain (-o)",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "synthstrip_brain.nii.gz",
+      "output": true
+    },
+    {
+      "id": "mask",
+      "name": "Optional output binary brain mask (-m)",
+      "type": "String",
+      "value-key": "[MASK]",
+      "command-line-flag": "-m",
+      "optional": true,
+      "default-value": "synthstrip_mask.nii.gz",
+      "output": true
+    },
+    {
+      "id": "border",
+      "name": "Mask border threshold in mm (-b)",
+      "description": "Distance from brain boundary in mm (default 1).",
+      "type": "Number",
+      "value-key": "[BORDER]",
+      "command-line-flag": "-b",
+      "optional": true,
+      "default-value": 1
+    },
+    {
+      "id": "no_csf",
+      "name": "Exclude CSF from brain border (--no-csf)",
+      "type": "Flag",
+      "value-key": "[NO_CSF]",
+      "command-line-flag": "--no-csf",
+      "optional": true,
+      "default-value": false
+    }
+  ],
+  "output-files": [
+    { "id": "brain", "name": "Skull-stripped brain volume", "path-template": "[OUTPUT]", "kind": "nifti" },
+    { "id": "mask", "name": "Binary brain mask", "path-template": "[MASK]", "kind": "nifti", "when": { "input": "mask", "truthy": true } }
+  ]
+}

@@ -5,11 +5,35 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Neurodesk</title>
     <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #1f1f1f; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #1f1f1f; color: #d4d4d4; font: 14px/1.5 system-ui, -apple-system, sans-serif; }
       #workbench { height: 100vh; }
+      #boot-splash {
+        position: fixed; inset: 0; z-index: 2000; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; gap: 12px; background: #1f1f1f; padding: 24px; text-align: center;
+      }
+      #boot-splash[hidden] { display: none; }
+      #boot-splash img { width: 56px; height: 56px; }
+      #boot-splash-status { margin: 0; color: #cccccc; font-size: 14px; }
+      #boot-splash-links { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; font-size: 13px; }
+      #boot-splash-links a { color: #7cb7ff; text-decoration: none; }
+      #boot-splash-links a:hover { text-decoration: underline; }
+      #boot-splash-reload {
+        padding: 6px 14px; border-radius: 4px; border: 1px solid #3c3c3c;
+        background: #0e639c; color: #ffffff; font: inherit; cursor: pointer;
+      }
     </style>
   </head>
   <body>
+    <div id="boot-splash" role="status" aria-live="polite">
+      <img src="/brand/neurodesk.svg" alt="" width="56" height="56">
+      <p id="boot-splash-status">Loading VS Code…</p>
+      <button id="boot-splash-reload" type="button" hidden>Reload</button>
+      <nav id="boot-splash-links" aria-label="Switch Neurodesk interface">
+        <a href="./">Desktop</a>
+        <a href="./containers.html">Containers</a>
+        <a href="./jupyter.html">JupyterLite</a>
+      </nav>
+    </div>
     <div id="workbench"></div>
     <script type="module" src="/src/vscode/main.ts"></script>
   </body>

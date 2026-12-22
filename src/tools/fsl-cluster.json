@@ -1,0 +1,138 @@
+{
+  "id": "fsl-cluster",
+  "name": "fsl fsl-cluster",
+  "description": "FSL fsl-cluster (6.0.7+): threshold a statistical map, report connected clusters on stdout, and optionally write cluster-index, thresholded, cluster-size, or local-maxima outputs.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fsl-cluster [INPUT] [THRESHOLD] [CONNECTIVITY] [MINEXTENT] [MM] [OINDEX] [OTHRESH] [OSIZE] [OLMAX]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input statistical volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "command-line-flag": "-i",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "threshold",
+      "name": "Cluster-forming threshold",
+      "description": "Voxel intensity threshold (e.g. z > 3.1).",
+      "type": "Number",
+      "value-key": "[THRESHOLD]",
+      "command-line-flag": "-t",
+      "default-value": 3.1
+    },
+    {
+      "id": "connectivity",
+      "name": "Voxel connectivity",
+      "description": "Connected-component neighborhood (default 26).",
+      "type": "Number",
+      "value-key": "[CONNECTIVITY]",
+      "command-line-flag": "--connectivity",
+      "command-line-flag-separator": "=",
+      "optional": true,
+      "value-choices": [6, 18, 26]
+    },
+    {
+      "id": "minextent",
+      "name": "Minimum cluster size (voxels)",
+      "description": "Discard clusters smaller than this voxel count.",
+      "type": "Number",
+      "value-key": "[MINEXTENT]",
+      "command-line-flag": "--minextent",
+      "command-line-flag-separator": "=",
+      "optional": true,
+      "minimum": 1
+    },
+    {
+      "id": "mm",
+      "name": "Report coordinates in mm",
+      "type": "Flag",
+      "value-key": "[MM]",
+      "command-line-flag": "--mm",
+      "optional": true,
+      "default-value": true
+    },
+    {
+      "id": "oindex",
+      "name": "Output cluster index NIfTI",
+      "description": "Optional integer-labeled cluster parcellation image (-o).",
+      "type": "String",
+      "value-key": "[OINDEX]",
+      "command-line-flag": "-o",
+      "optional": true,
+      "output": true
+    },
+    {
+      "id": "othresh",
+      "name": "Output thresholded image",
+      "description": "Optional thresholded statistical image (--othresh=path).",
+      "type": "String",
+      "value-key": "[OTHRESH]",
+      "command-line-flag": "--othresh",
+      "command-line-flag-separator": "=",
+      "optional": true,
+      "output": true
+    },
+    {
+      "id": "osize",
+      "name": "Output cluster-size image",
+      "description": "Optional image where each voxel stores its cluster size (--osize=path).",
+      "type": "String",
+      "value-key": "[OSIZE]",
+      "command-line-flag": "--osize",
+      "command-line-flag-separator": "=",
+      "optional": true,
+      "output": true
+    },
+    {
+      "id": "olmax",
+      "name": "Output local maxima text file",
+      "description": "Optional TSV/text file of local maxima coordinates (--olmax=path).",
+      "type": "String",
+      "value-key": "[OLMAX]",
+      "command-line-flag": "--olmax",
+      "command-line-flag-separator": "=",
+      "optional": true,
+      "output": true
+    }
+  ],
+  "output-files": [
+    {
+      "id": "cluster_table",
+      "name": "Cluster summary table (stdout)",
+      "path-template": "",
+      "kind": "stdout"
+    },
+    {
+      "id": "oindex_nii",
+      "name": "Cluster index parcellation NIfTI",
+      "path-template": "[OINDEX:strip_nii].nii.gz",
+      "when": { "input": "oindex", "truthy": true },
+      "kind": "nifti"
+    },
+    {
+      "id": "othresh_nii",
+      "name": "Thresholded stat NIfTI",
+      "path-template": "[OTHRESH:strip_nii].nii.gz",
+      "when": { "input": "othresh", "truthy": true },
+      "kind": "nifti"
+    },
+    {
+      "id": "osize_nii",
+      "name": "Cluster size NIfTI",
+      "path-template": "[OSIZE:strip_nii].nii.gz",
+      "when": { "input": "osize", "truthy": true },
+      "kind": "nifti"
+    },
+    {
+      "id": "olmax_txt",
+      "name": "Local maxima text table",
+      "path-template": "[OLMAX]",
+      "when": { "input": "olmax", "truthy": true },
+      "kind": "file"
+    }
+  ]
+}

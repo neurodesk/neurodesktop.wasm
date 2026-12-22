@@ -62,7 +62,7 @@ async function windowFrom(source: ArchiveSource, start: number, length: number, 
   const label = `simg/${name}`;
   return trackDownload(activity, label, async (receive) => {
     const deadline = AbortSignal.timeout(60_000);
-    const { response: result, manifest } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
+    const { response: result, manifest, resolvedUrl } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(result.headers.get("Content-Range") ?? "");
     const etag = manifest?.digest ?? result.headers.get("ETag");
     const size = Number(manifest?.size ?? range?.[3]);
@@ -77,7 +77,7 @@ async function windowFrom(source: ArchiveSource, start: number, length: number, 
     if (manifest && bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== manifest.blocks[start / WINDOW]) {
       throw new Error("Archive range failed its published SHA-256 check.");
     }
-    return { bytes, size, etag };
+    return { bytes, size, etag, resolvedUrl };
   });
 }
 
@@ -87,51 +87,99 @@ export class RemoteArchive implements Archive {
   private readonly windows = new Map<number, Uint8Array<ArrayBuffer>>();
   readonly size: number;
   readonly etag: string;
+  readonly resolvedUrl: string;
   readonly source: ArchiveSource;
   readonly ranges: ArchiveRanges;
   private readonly windowSize: number;
+  private readonly lifetimeSignal?: AbortSignal;
   private readonly activity?: CvmfsActivity;
 
-  private constructor(source: ArchiveSource, first: Awaited<ReturnType<typeof windowFrom>>, windowSize: number, activity?: CvmfsActivity) {
+  private constructor(
+    source: ArchiveSource,
+    first: Awaited<ReturnType<typeof windowFrom>>,
+    windowSize: number,
+    lifetimeSignal?: AbortSignal,
+    activity?: CvmfsActivity,
+  ) {
     this.source = source;
     this.size = first.size;
     this.etag = first.etag;
+    this.resolvedUrl = first.resolvedUrl;
     this.windowSize = windowSize;
+    this.lifetimeSignal = lifetimeSignal;
     this.activity = activity;
-    // Different window sizes must not overwrite each other's saved ranges.
+    // Different window sizes and unindexed effective URLs must not overwrite each other's saved ranges.
+    // Version unindexed keys ("v2/") so pre-Wave-Z alternate ranges cached under the primary URL are never reused.
     const layout = windowSize === WINDOW ? "" : "/" + windowSize;
-    this.ranges = new ArchiveRanges(source.key, this.etag + "/" + this.size + layout);
+    const rangeScope = source.manifest ? source.key : this.resolvedUrl;
+    const versionPrefix = source.manifest ? "" : "v2/";
+    this.ranges = new ArchiveRanges(rangeScope, versionPrefix + this.etag + "/" + this.size + layout);
     this.windows.set(0, first.bytes);
   }
 
-  static async open(source: ArchiveSource, signal: AbortSignal, activity?: CvmfsActivity) {
+  static async open(source: ArchiveSource, signal: AbortSignal, lifetimeSignal?: AbortSignal, activity?: CvmfsActivity) {
     // Indexed archives are verified against their published 4 MiB hashes.
     // Smaller windows cut overfetch for sparse reads from a direct mirror.
     const windowSize = source.manifest ? WINDOW : (isLinuxEmu() ? LINUXEMU_MIRROR_WINDOW : MIRROR_WINDOW);
-    const first = await windowFrom(source, 0, windowSize, signal, activity);
-    const archive = new RemoteArchive(source, first, windowSize, activity);
-    void archive.ranges.write(0, first.bytes);
+    const combined = lifetimeSignal ? AbortSignal.any([signal, lifetimeSignal]) : signal;
+    const first = await windowFrom(source, 0, windowSize, combined, activity);
+    const archive = new RemoteArchive(source, first, windowSize, lifetimeSignal, activity);
+    await archive.ranges.write(0, first.bytes);
     return archive;
   }
 
   workerDescriptor(): SifWorkerDescriptor {
     const layout = this.windowSize === WINDOW ? "" : "/" + this.windowSize;
+    const versionPrefix = this.source.manifest ? "" : "v2/";
     const name = decodeURIComponent(this.source.key.split("/").pop() || "archive.simg");
     const win0 = this.windows.get(0);
     const { resolved, alternate } = ArchiveSource.urls(this.source);
     return {
       kind: "remote",
-      key: this.source.key,
-      resolved,
+      key: this.source.manifest ? this.source.key : this.resolvedUrl,
+      resolved: resolved ?? this.resolvedUrl,
       alternate,
       size: this.size,
       etag: this.etag,
       windowSize: this.windowSize,
       manifestBlocks: this.source.manifest?.blocks,
-      cacheVersion: this.etag + "/" + this.size + layout,
+      cacheVersion: versionPrefix + this.etag + "/" + this.size + layout,
       label: `simg/${name}`,
       initialWindow0: win0 ? win0.slice() : undefined,
     };
+  }
+
+  private async fetchWindowWithRetry(start: number): Promise<Uint8Array<ArrayBuffer>> {
+    const delays = [250, 750];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      this.lifetimeSignal?.throwIfAborted();
+      try {
+        const result = await windowFrom(this.source, start, this.windowSize, this.lifetimeSignal, this.activity);
+        if (
+          result.size !== this.size ||
+          result.etag !== this.etag ||
+          (!this.source.manifest && result.resolvedUrl !== this.resolvedUrl)
+        ) {
+          throw new Error("Archive changed on the mirror. Reopen the image.");
+        }
+        return result.bytes;
+      } catch (err) {
+        lastError = err;
+        if (this.lifetimeSignal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Never retry deterministic integrity/version mismatches.
+        if (msg.includes("Archive changed") || msg.includes("SHA-256 check")) throw err;
+        if (attempt < delays.length) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => { clearTimeout(t); reject(this.lifetimeSignal?.reason ?? new DOMException("Aborted", "AbortError")); };
+            const t = setTimeout(() => { this.lifetimeSignal?.removeEventListener("abort", onAbort); resolve(); }, delays[attempt]);
+            this.lifetimeSignal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+      }
+    }
+    throw lastError;
   }
 
   private async window(start: number) {
@@ -147,10 +195,8 @@ export class RemoteArchive implements Archive {
         const length = Math.min(this.windowSize, this.size - start);
         let bytes = await this.ranges.read(start, length);
         if (!bytes) {
-          const result = await windowFrom(this.source, start, this.windowSize, undefined, this.activity);
-          if (result.size !== this.size || result.etag !== this.etag) throw new Error("Archive changed on the mirror. Reopen the image.");
-          bytes = result.bytes;
-          void this.ranges.write(start, bytes);
+          bytes = await this.fetchWindowWithRetry(start);
+          await this.ranges.write(start, bytes);
         }
         this.windows.set(start, bytes);
         if (this.windows.size * this.windowSize > 6 * WINDOW) this.windows.delete(this.windows.keys().next().value!);
@@ -165,7 +211,7 @@ export class RemoteArchive implements Archive {
   // contiguous gap. Large images never need to fit in browser memory.
   streamFrom(offset: number, signal: AbortSignal): ReadableStream<Uint8Array> {
     const retained = new Map(this.windows);
-    const { source, size, etag, ranges, windowSize } = this;
+    const { source, size, etag, resolvedUrl: pinnedUrl, ranges, windowSize } = this;
     async function* remaining() {
       let position = offset;
       const stored = (await ranges.offsets()).filter(n => Number.isSafeInteger(n) && n >= 0 && n < size && n % windowSize === 0);
@@ -178,9 +224,10 @@ export class RemoteArchive implements Archive {
         if (boundary !== size && !bytes) continue;
 
         if (position < boundary) {
-          const { response, manifest } = await source.fetch(`bytes=${position}-${boundary - 1}`, signal);
+          const { response, manifest, resolvedUrl } = await source.fetch(`bytes=${position}-${boundary - 1}`, signal);
           const range = response.headers.get("Content-Range");
           if (!response.body || response.status !== 206 || (manifest?.digest ?? response.headers.get("ETag")) !== etag ||
+              (!manifest && resolvedUrl !== pinnedUrl) ||
               (range !== `bytes ${position}-${boundary - 1}/${size}` && (range !== null || !manifest))) {
             await response.body?.cancel();
             throw new Error("The archive mirror returned a different image or byte range.");
