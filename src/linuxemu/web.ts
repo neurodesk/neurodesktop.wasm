@@ -60,6 +60,13 @@ function kindToVnode(type: string): number {
   return 1;
 }
 
+function isPhoneDevice(): boolean {
+  const ua = navigator.userAgent ?? "";
+  if (/iPhone|iPod|Android.*Mobile|Windows Phone/i.test(ua)) return true;
+  const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  return coarse && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) < 700;
+}
+
 class LinuxEmuKernel implements WorkerKernel {
   readonly cmdline: string;
   readonly memoryMiB = 512;
@@ -276,10 +283,7 @@ class LinuxEmuKernel implements WorkerKernel {
 
   async attachCanvas(canvas: HTMLCanvasElement): Promise<void> {
     if (this.renderer && this.renderer.canvas === canvas) return;
-    const isMobile =
-      (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
-      /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent ?? "");
-    const maxDpr = isMobile ? 1 : 2;
+    const maxDpr = isPhoneDevice() ? 1 : 2;
     const r = await WebGpuRenderer.create(canvas, this.displayMode.width, this.displayMode.height, maxDpr);
     if (!r) throw new Error("WebGPU is unavailable in this browser. Enable WebGPU (Chrome/Edge/Safari 26+) to run the linuxemu WebGPU desktop.");
     this.renderer = r;
@@ -839,9 +843,7 @@ export async function createKernel(options: CreateKernelOptions = {}): Promise<W
   if (typeof SharedArrayBuffer === "undefined") {
     throw new Error("linuxemu requires cross-origin isolation (SharedArrayBuffer). Reload the page so the isolation headers take effect.");
   }
-  const mobile =
-    (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
-    /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent ?? "");
+  const mobile = isPhoneDevice();
   const explicitCpus = Number(new URLSearchParams(location.search).get("cpus"));
   const base = new URL("./linuxemu/", document.baseURI);
   const worker = new Worker(new URL("./kernel.worker.ts", import.meta.url), { type: "module" });
@@ -905,10 +907,7 @@ export async function createKernel(options: CreateKernelOptions = {}): Promise<W
       straceUrl: new URL("strace", base).href,
       cpus,
       mobile,
-      // On iOS/mobile WebKit, disable dynamic WASM-JIT by default: Apple JSC's OMG tier-up of the
-      // 48 KiB `_translate_block` function spikes WebContent RSS by +150-216 MiB (triggering iOS
-      // Jetsam when the first app opens). Desktop keeps full WASM-JIT; mobile can opt in with ?jit=1.
-      noJit: new URLSearchParams(location.search).get("nojit") === "1" || (mobile && new URLSearchParams(location.search).get("jit") !== "1"),
+      noJit: new URLSearchParams(location.search).get("nojit") === "1",
       width,
       height,
       cmdCtrlSab,

@@ -2,7 +2,7 @@
 import type { MenuBundle } from "./menu-bundle.ts";
 interface Layout { menu?: MenuBundle; version: number; imageId: string; pack: string; bytes: number }
 
-export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement, signal: AbortSignal, activity: () => void, skipStreamBundle = false) {
+export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement, signal: AbortSignal, activity: () => void) {
   const images = new URL("./images/", document.baseURI);
   const raw = new URL("neurodesktop.erofs", images).href;
   let menu: MenuBundle | undefined;
@@ -28,7 +28,7 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
     if ((layout.version !== 1 && layout.version !== 2) || !/^[0-9a-f]{64}$/.test(layout.imageId)) return { url, close, menu };
     url = layout.version === 2 ? new URL(`neurodesktop-${layout.imageId}.erofs`, images).href : raw + "?image=" + layout.imageId;
     menu = layout.menu;
-    if (skipStreamBundle || !("serviceWorker" in navigator) || !layout.bytes) return { url, close, menu };
+    if (!("serviceWorker" in navigator) || !layout.bytes) return { url, close, menu };
     await navigator.serviceWorker.register(new URL("isolation.js", document.baseURI), { scope: "./" });
     if (!navigator.serviceWorker.controller) {
       await new Promise<void>(resolve => {

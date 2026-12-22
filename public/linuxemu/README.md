@@ -6,7 +6,7 @@ Keeping these artifacts checked in lets the GitHub Pages workflow (`.github/work
 
 ## Source Provenance
 
-- **Emulator / WebGPU WM / `strace`:** `r2` branch `feat/linuxemu-webgpu-desktop`, commit `911184a109644f1fb0623d13f161a58152cd9ca7`
+- **Emulator / WebGPU WM / `strace`:** `r2` branch `feat/linuxemu-webgpu-desktop`, commit `4610260131ab6d14da9516b76a9edff54ad2b2a2`
 - **Native X11 Desktop Apps (`neuro-term`, `neuro-files`):** [`scripts/x11-apps/`](../../scripts/x11-apps/) in this repository
 - **Shell & Coreutils (`busybox`):** Static Linux `x86_64` BusyBox binary
 
@@ -24,7 +24,7 @@ Keeping these artifacts checked in lets the GitHub Pages workflow (`.github/work
 
 ## Rebuild Commands
 
-From the `r2` repository at commit `911184a109644f1fb0623d13f161a58152cd9ca7`:
+From the `r2` repository at commit `4610260131ab6d14da9516b76a9edff54ad2b2a2`:
 
 ```sh
 # Single-vCPU lazily-growing runtime

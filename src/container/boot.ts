@@ -41,17 +41,13 @@ export async function bootContainerKernel(options: BootOptions): Promise<KernelH
       commands: options.commands as unknown as import("../linuxemu/types.ts").CommandsOption,
     })) as unknown as KernelHandle;
   }
-  const mobile =
-    (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
-    /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent ?? "");
-  const effectiveCpus = mobile && options.cpus === undefined ? 1 : cpus;
-  options.log(`Booting with ${effectiveCpus} vCPU${effectiveCpus === 1 ? "" : "s"}\n`);
+  options.log(`Booting with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
   return createKernel({
     kernel: kernelWasm,
     worker: true,
-    cpus: effectiveCpus,
-    memoryMiB: mobile ? 256 : MEMORY_MIB,
-    memoryFallbackMiB: mobile ? [192, 128, 96, 64] : [...MEMORY_FALLBACK_MIB],
+    cpus,
+    memoryMiB: MEMORY_MIB,
+    memoryFallbackMiB: [...MEMORY_FALLBACK_MIB],
     mounts: options.mounts,
     log: options.log,
     commands: options.commands,

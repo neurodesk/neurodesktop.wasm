@@ -281,24 +281,21 @@ async function boot(): Promise<void> {
     }
 
     const touch = matchMedia("(pointer: coarse)").matches;
-    const mobile = touch || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent ?? "");
-    const explicitCpus = Number(new URLSearchParams(location.search).get("cpus"));
-    const unkernelCpus = mobile && !(Number.isInteger(explicitCpus) && explicitCpus > 0) ? 1 : cpus;
     const image = await desktopImage(streamLabel, streamBar,
-      AbortSignal.any([session.signal, bootDeadline.signal]), bootActivity, mobile);
+      AbortSignal.any([session.signal, bootDeadline.signal]), bootActivity);
     vm = await createKernel({
-      cpus: unkernelCpus,
+      cpus,
       cmdline: "console=hvc0 rdinit=/init" + (touch ? " neurodesktop.touch=1" : ""),
       kernel: kernelWasm,
       distro: { kind: "http", url: image.url, readOnly: true, chunkSize: new URL(image.url).searchParams.has("desktop") ? 16384 : 262144 },
       onProgress: event => { bootActivity(); progress.kernel(event); },
       worker: true,
-      memoryMiB: mobile ? 256 : 4096,
-      memoryFallbackMiB: mobile ? [192, 128, 96, 64] : [...memoryFallbackMiB],
+      memoryMiB: 4096,
+      memoryFallbackMiB: [...memoryFallbackMiB],
       display: desktopSize(desktop),
       gpu: true,
       gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
-      vk: !mobile && "gpu" in navigator,
+      vk: "gpu" in navigator,
       signal: bootDeadline.signal,
       log: (message) => appendLog(`${message}\n`),
     });
