@@ -493,7 +493,6 @@ main { position: relative; min-height: 0; background: #000; }
 #boot:has(#desktop-progress:not([hidden])) #boot-progress { display: none; }
 #boot {
   position: absolute;
-  z-index: 100;
   inset: 0;
   display: grid;
   place-content: center;
