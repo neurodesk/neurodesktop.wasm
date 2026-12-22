@@ -64,7 +64,9 @@ function isPhoneDevice(): boolean {
   const ua = navigator.userAgent ?? "";
   if (/iPhone|iPod|Android.*Mobile|Windows Phone/i.test(ua)) return true;
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
-  return coarse && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) < 700;
+  const minScreen = Math.min(window.screen?.width || 9999, window.screen?.height || 9999);
+  const minViewport = Math.min(window.innerWidth || 9999, window.innerHeight || 9999);
+  return coarse && (minScreen < 700 || minViewport < 700);
 }
 
 class LinuxEmuKernel implements WorkerKernel {
@@ -908,6 +910,10 @@ export async function createKernel(options: CreateKernelOptions = {}): Promise<W
       cpus,
       mobile,
       noJit: new URLSearchParams(location.search).get("nojit") === "1",
+      jitMode: (() => {
+        const jm = new URLSearchParams(location.search).get("jit");
+        return jm === "compact" || jm === "table" || jm === "full" ? jm : "auto";
+      })(),
       width,
       height,
       cmdCtrlSab,

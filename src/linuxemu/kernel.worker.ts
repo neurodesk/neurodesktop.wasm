@@ -21,6 +21,7 @@ interface InitMessage {
   cpus: number;
   mobile?: boolean;
   noJit?: boolean;
+  jitMode?: "auto" | "compact" | "table" | "full";
   width: number;
   height: number;
   cmdCtrlSab: SharedArrayBuffer;
@@ -323,10 +324,12 @@ async function bootWorker(cfg: InitMessage): Promise<void> {
     }
   };
   const jitEnabled = !cfg.noJit;
-  const jitTableMax = isMobile ? 2048 : 131072;
-  const jitHashCap = isMobile ? 1024 : 120000;
-  const jitTable = jitEnabled
-    ? new WebAssembly.Table({ initial: isMobile ? 128 : 2048, maximum: jitTableMax, element: "anyfunc" })
+  const jitCompact = jitEnabled && (cfg.jitMode === "compact" || (isMobile && cfg.jitMode !== "full"));
+  const jitUseTable = jitEnabled && (cfg.jitMode === "table" || cfg.jitMode === "full" || !isMobile);
+  const jitTableMax = jitCompact ? 640 : 131072;
+  const jitHashCap = jitCompact ? 256 : 120000;
+  const jitTable = jitUseTable
+    ? new WebAssembly.Table({ initial: jitCompact ? 128 : 2048, maximum: jitTableMax, element: "anyfunc" })
     : null;
   const jitFns: Array<((r: number, x: number, t: number, p: number, b: bigint) => bigint | number) | null> = [null];
   const jitByHash = new Map<string, { id: number; bytes: Uint8Array }>();
@@ -490,13 +493,16 @@ async function bootWorker(cfg: InitMessage): Promise<void> {
         if (fd === 20) {
           if (cfg.noJit) return 0n;
           if (len === 0) {
+            let caps = 1; // bit0=enabled
+            if (jitUseTable) caps |= 2; // bit1=table (return_call_indirect)
             if (sharedMemory && sharedMaxPages > 0) {
               if (ptr !== 0) {
                 cachedDv.setBigUint64(ptr + 80, BigInt(sharedMaxPages), true);
               }
-              return 7n; // bit0=enabled | bit1=table | bit2=shared_mem
+              caps |= 4; // bit2=shared_mem
             }
-            return 3n;
+            if (jitCompact) caps |= 8; // bit3=compact mobile JIT (higher hot threshold, smaller CFGs)
+            return BigInt(caps);
           }
           const fn = jitFns[len];
           if (!fn) return 0n;
@@ -614,13 +620,14 @@ async function bootWorker(cfg: InitMessage): Promise<void> {
               if (eq) return BigInt(cached.id);
             }
             const mod = new WebAssembly.Module(raw);
-            const inst = new WebAssembly.Instance(mod, { env: { mem: memory!, tbl: jitTable! } });
+            const envObj: WebAssembly.ModuleImports = jitTable ? { mem: memory!, tbl: jitTable } : { mem: memory! };
+            const inst = new WebAssembly.Instance(mod, { env: envObj });
             const id = jitFns.length;
-            if (!jitTable || id >= jitTableMax) return 0n;
-            if (id >= jitTable.length) jitTable.grow(Math.min(1024, jitTableMax - jitTable.length));
+            if (id >= jitTableMax) return 0n;
+            if (jitTable && id >= jitTable.length) jitTable.grow(Math.min(1024, jitTableMax - jitTable.length));
             const execFn = inst.exports.exec as (r: number, x: number, t: number, p: number, b: bigint) => bigint | number;
             jitFns.push(execFn);
-            jitTable.set(id, inst.exports.exec as Function);
+            if (jitTable) jitTable.set(id, inst.exports.exec as Function);
             if (!cached && jitByHash.size < jitHashCap) jitByHash.set(hkey, { id, bytes: raw });
             jitBlocks++;
             return BigInt(id);
