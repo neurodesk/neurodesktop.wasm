@@ -673,6 +673,7 @@ export class ArchiveStorage {
         }
         await writer.seek(offset);
         progress(offset, size);
+        let sliceStart = performance.now();
         for (;;) {
           signal.throwIfAborted();
           const { done, value } = await reader.read();
@@ -684,6 +685,11 @@ export class ArchiveStorage {
           hash?.update(value);
           offset += value.byteLength;
           progress(offset, size);
+          // Yield periodically so large archive saves & SHA-256 never block main-thread animation frames.
+          if (performance.now() - sliceStart >= 10) {
+            await new Promise<void>((r) => setTimeout(r, 0));
+            sliceStart = performance.now();
+          }
         }
         if (size !== offset) throw new Error("Incomplete archive download.");
         if (hash && "sha256:" + bytesToHex(hash.digest()) !== digest) {

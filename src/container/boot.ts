@@ -1,6 +1,8 @@
 import kernelWasm from "unkernel/unkernel.wasm?url";
 import { createKernel, type CommandsOption, type Fs, type KernelHandle } from "unkernel/web";
-import { prepareCpus } from "../cpus.ts";
+import { createKernel as createLinuxEmuKernel } from "../linuxemu/web.ts";
+import { isLinuxEmu } from "../engine.ts";
+import { ensureIsolation, prepareCpus } from "../cpus.ts";
 
 // Neurodesktop's sizes: ask for 4 GiB, then step down until the browser agrees.
 const MEMORY_MIB = 4096;
@@ -33,6 +35,19 @@ export interface BootOptions {
 export async function bootContainerKernel(options: BootOptions): Promise<KernelHandle> {
   const cpus = options.cpus ?? await prepareCpus(options.log, options.serviceWorker);
   if (cpus === undefined) return new Promise<never>(() => {});
+  if (isLinuxEmu()) {
+    if (!crossOriginIsolated && await ensureIsolation(options.log, options.serviceWorker) === "reloading") {
+      return new Promise<never>(() => {});
+    }
+    options.log(`Booting linuxemu x86_64 with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
+    return (await createLinuxEmuKernel({
+      worker: true,
+      cpus,
+      mounts: options.mounts as unknown as Record<string, import("../linuxemu/types.ts").FsSource>,
+      log: options.log,
+      commands: options.commands as unknown as import("../linuxemu/types.ts").CommandsOption,
+    })) as unknown as KernelHandle;
+  }
   options.log(`Booting with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
   return createKernel({
     kernel: kernelWasm,

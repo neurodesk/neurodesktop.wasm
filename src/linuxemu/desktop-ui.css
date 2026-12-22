@@ -1,0 +1,585 @@
+/* Bundled local Inter & JetBrains Mono fonts for Neurodesktop WebGPU workstation */
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* =========================================================================
+   Scoped Linuxemu WebGPU Desktop Theme (Astra 6.3 Graphical Design System)
+   Leaves ARM64 unkernel untouched when .engine-linuxemu is absent.
+   ========================================================================= */
+body.engine-linuxemu {
+  --nd-bg: #111113;
+  --nd-bar: #141315;
+  --nd-surface: #201F21;
+  --nd-text: #F2F2F1;
+  --nd-secondary: #C4C2C5;
+  --nd-muted: #A3A1A5;
+  --nd-olive: #94BC61;
+  --nd-olive-text: #B9DB92;
+  --nd-olive-bright: #D1E8B5;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--nd-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+body.engine-linuxemu #desktop {
+  background: #111113;
+}
+
+/* --- Centered Empty-State Ready Card (§3.2) --- */
+body.engine-linuxemu #desktop-ready {
+  position: absolute;
+  left: 50%;
+  right: auto;
+  top: 50%;
+  bottom: auto;
+  margin: 0;
+  translate: none !important;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100vw - 40px));
+  max-width: 440px;
+  padding: 24px;
+  border-radius: 18px;
+  background: rgba(32, 31, 33, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-left: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.38), 0 4px 12px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(18px);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  animation: nd-ready-in 160ms ease-out;
+}
+@keyframes nd-ready-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 4px)); }
+  to { opacity: 1; transform: translate(-50%, -50%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.engine-linuxemu #desktop-ready { animation: none; }
+}
+
+body.engine-linuxemu #desktop-ready-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  color: var(--nd-text);
+}
+body.engine-linuxemu #desktop-ready-heading::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--nd-olive);
+  flex: none;
+}
+body.engine-linuxemu .ready-subtitle {
+  margin: 4px 0 20px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--nd-muted);
+}
+
+body.engine-linuxemu .desktop-ready-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+body.engine-linuxemu .desktop-ready-actions button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 80px;
+  min-height: 80px;
+  padding: 10px 8px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--nd-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+body.engine-linuxemu .desktop-ready-actions button:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--nd-text);
+}
+body.engine-linuxemu .desktop-ready-actions button.ready-tile-primary {
+  background: rgba(148, 188, 97, 0.09);
+  border-color: rgba(148, 188, 97, 0.22);
+  color: var(--nd-text);
+}
+body.engine-linuxemu .desktop-ready-actions button.ready-tile-primary svg {
+  color: var(--nd-olive);
+}
+body.engine-linuxemu .desktop-ready-actions button.ready-tile-primary:hover {
+  background: rgba(148, 188, 97, 0.16);
+  border-color: rgba(148, 188, 97, 0.34);
+}
+@media (max-width: 520px) {
+  body.engine-linuxemu .desktop-ready-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* --- Unified 48px Browser Bottom Bar (§3.3) --- */
+body.engine-linuxemu .topbar {
+  width: 100%;
+  max-width: 100vw;
+  min-height: calc(48px + var(--toolbar-safe-bottom));
+  height: auto;
+  padding: 0 max(16px, env(safe-area-inset-right)) var(--toolbar-safe-bottom) max(16px, env(safe-area-inset-left));
+  background: var(--nd-bar);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  gap: 12px;
+}
+
+body.engine-linuxemu .topbar > .brand {
+  flex: none;
+}
+
+/* Keep non-modal notices pinned inside the viewport regardless of bottom-bar width */
+body.engine-linuxemu #notices {
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: calc(48px + env(safe-area-inset-bottom, 0px) + 12px);
+  width: min(368px, calc(100vw - 24px));
+}
+
+body.engine-linuxemu .brand img,
+body.engine-linuxemu .brand svg {
+  max-width: 128px;
+}
+
+/* Engine selector pill (left) */
+body.engine-linuxemu .engine-menu {
+  flex: none;
+}
+body.engine-linuxemu .engine-menu > summary {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(148, 188, 97, 0.08);
+  border: 1px solid rgba(148, 188, 97, 0.22);
+  color: var(--nd-olive-text);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.05px;
+}
+body.engine-linuxemu .engine-menu > summary:hover,
+body.engine-linuxemu .engine-menu[open] > summary {
+  background: rgba(148, 188, 97, 0.15);
+  border-color: rgba(148, 188, 97, 0.36);
+  color: var(--nd-olive-bright);
+}
+
+/* Center + Right controls layout */
+body.engine-linuxemu .topbar .controls {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  margin-left: 8px;
+}
+
+body.engine-linuxemu .launchers {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  margin-inline: 0;
+}
+
+/* All bottom bar launcher / switcher items */
+body.engine-linuxemu .launchers > button,
+body.engine-linuxemu .dock-extra > button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--nd-secondary);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+  white-space: nowrap;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+body.engine-linuxemu .launchers > button svg,
+body.engine-linuxemu .dock-extra > button svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+
+/* Remove legacy blue background & outline on Applications button; hide disabled touch keyboard */
+body.engine-linuxemu #apps-open {
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--nd-secondary);
+}
+body.engine-linuxemu #apps-open:hover {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: var(--nd-text);
+}
+body.engine-linuxemu #guest-keyboard {
+  display: none;
+}
+body.engine-linuxemu #guest-keyboard:disabled {
+  display: none;
+}
+@media (pointer: coarse) {
+  body.engine-linuxemu #guest-keyboard:not(:disabled) {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 8px;
+    justify-content: center;
+  }
+  body.engine-linuxemu #guest-keyboard[aria-expanded="true"] {
+    background: var(--nd-olive-tint);
+    color: var(--nd-olive-light);
+    box-shadow: inset 0 0 0 1px rgba(148, 188, 97, 0.35);
+  }
+}
+
+/* Touch keyboard accessory row (Esc, Tab, Ctrl, Arrows, Done) matching dark charcoal + olive palette */
+body.engine-linuxemu #keyboard-tools {
+  background: var(--nd-bar);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  gap: 5px;
+  padding: 5px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+body.engine-linuxemu[data-soft-keyboard] #keyboard-tools {
+  padding-bottom: 5px;
+}
+body.engine-linuxemu #keyboard-tools button {
+  background: var(--nd-surface-2);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  color: var(--nd-text);
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 44px;
+  transition: background-color 90ms ease, border-color 90ms ease, color 90ms ease;
+}
+body.engine-linuxemu #keyboard-tools button:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+body.engine-linuxemu #keyboard-tools #guest-ctrl[aria-pressed="true"] {
+  background: var(--nd-olive-tint);
+  border-color: rgba(148, 188, 97, 0.5);
+  color: var(--nd-olive-light);
+}
+body.engine-linuxemu #keyboard-tools #keyboard-done {
+  background: var(--nd-olive-tint);
+  border-color: rgba(148, 188, 97, 0.35);
+  color: var(--nd-olive-light);
+  font-weight: 600;
+}
+
+body.engine-linuxemu .launchers > button:hover:not(:disabled),
+body.engine-linuxemu .dock-extra > button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--nd-text);
+}
+body.engine-linuxemu .launchers > button:active:not(:disabled),
+body.engine-linuxemu .dock-extra > button:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.095);
+  color: var(--nd-text);
+}
+
+/* Running inactive: subtle fill + centered 4px muted dot */
+body.engine-linuxemu .launchers button[data-running="true"] {
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--nd-secondary);
+}
+body.engine-linuxemu .launchers button[data-running="true"]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: var(--nd-muted);
+  transition: width 120ms ease, height 120ms ease, background-color 120ms ease;
+}
+
+/* Minimized: transparent + muted text + hollow 5px dot */
+body.engine-linuxemu .launchers button[data-minimized="true"] {
+  background: transparent;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .launchers button[data-minimized="true"]::after {
+  width: 5px;
+  height: 5px;
+  background: transparent;
+  border: 1.5px solid var(--nd-muted);
+  box-sizing: border-box;
+}
+
+/* Focused: olive tint fill + bright olive text + 18x3px olive bar */
+body.engine-linuxemu .launchers button[data-active="true"] {
+  background: rgba(148, 188, 97, 0.11);
+  color: var(--nd-olive-bright);
+}
+body.engine-linuxemu .launchers button[data-active="true"]:hover {
+  background: rgba(148, 188, 97, 0.16);
+}
+body.engine-linuxemu .launchers button[data-active="true"]::after {
+  width: 18px;
+  height: 3px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--nd-olive);
+}
+
+/* Multi-instance count badge */
+body.engine-linuxemu .dock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--nd-text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+body.engine-linuxemu button[data-active="true"] .dock-badge {
+  background: rgba(148, 188, 97, 0.24);
+  color: var(--nd-olive-bright);
+}
+
+/* Divider & extra individual window pills */
+body.engine-linuxemu .dock-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: rgba(255, 255, 255, 0.1);
+  flex: none;
+}
+body.engine-linuxemu .dock-extra {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+body.engine-linuxemu .dock-window-pill {
+  flex: 0 1 168px;
+  min-width: 68px;
+  max-width: 168px;
+  overflow: hidden;
+}
+body.engine-linuxemu .dock-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Multi-window popover (248px wide) */
+.dock-popover {
+  position: fixed;
+  z-index: 66;
+  width: 248px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #222023;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: "Inter", system-ui, sans-serif;
+}
+.dock-pop-header {
+  padding: 5px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: #A3A1A5;
+}
+.dock-pop-item,
+.dock-pop-new {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #E3E4E7;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+.dock-pop-item:hover,
+.dock-pop-new:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #F2F2F1;
+}
+.dock-pop-item[data-active="true"] {
+  background: rgba(148, 188, 97, 0.14);
+  color: #D1E8B5;
+}
+.dock-pop-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #77757B;
+  flex: none;
+}
+.dock-pop-item[data-active="true"] .dock-pop-dot { background: #94BC61; }
+.dock-pop-item[data-minimized="true"] .dock-pop-dot { background: transparent; border: 1.5px solid #77757B; }
+.dock-pop-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-pop-state {
+  font-size: 11px;
+  color: #A3A1A5;
+}
+.dock-pop-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.dock-pop-new {
+  color: #B9DB92;
+}
+
+/* Right utilities: quiet borderless Share folder, Downloads (hide permanent "idle"), Session */
+body.engine-linuxemu #share,
+body.engine-linuxemu #transfers > summary,
+body.engine-linuxemu #diagnostics > summary {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--nd-secondary);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+}
+body.engine-linuxemu #share:hover,
+body.engine-linuxemu #transfers > summary:hover,
+body.engine-linuxemu #diagnostics > summary:hover,
+body.engine-linuxemu #transfers[open] > summary,
+body.engine-linuxemu #diagnostics[open] > summary {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--nd-text);
+}
+body.engine-linuxemu #transfers[data-active="false"] #transfer-current {
+  display: none;
+}
+body.engine-linuxemu #transfers[data-active="false"] .transfer-dot {
+  background: #6D6B70;
+}
+body.engine-linuxemu #transfers[data-active="true"] .transfer-dot {
+  background: var(--nd-olive);
+}
+body.engine-linuxemu #transfer-current {
+  max-width: min(9rem, 13vw);
+}
+body.engine-linuxemu #share,
+body.engine-linuxemu #transfers,
+body.engine-linuxemu #diagnostics {
+  flex: 0 0 auto;
+}
+
+/* Popover panels matching 12px radius */
+body.engine-linuxemu .panel {
+  border-radius: 12px;
+  background: #1B1A1C;
+  border-color: rgba(255, 255, 255, 0.13);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+/* Responsive collapse (§3.3) */
+@media (max-width: 960px) {
+  body.engine-linuxemu #share span,
+  body.engine-linuxemu #transfers .transfer-label,
+  body.engine-linuxemu #diagnostics .summary-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  }
+}
+@media (max-width: 900px) {
+  body.engine-linuxemu .launchers > button:not([data-active="true"]) .summary-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  }
+}
+@media (pointer: coarse) {
+  body.engine-linuxemu .launchers > button,
+  body.engine-linuxemu #share,
+  body.engine-linuxemu #transfers > summary,
+  body.engine-linuxemu #diagnostics > summary {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

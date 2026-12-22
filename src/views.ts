@@ -1,3 +1,5 @@
+import { getEngine, isLinuxEmu, setEngine } from "./engine.ts";
+
 /** The site's interfaces to Neurodesk. All four interfaces share persisted /data when enabled. */
 export const VIEWS = [
   { id: "desktop", label: "Desktop", page: "index.html", title: "The Neurodesktop graphical session with applications, terminal and files" },
@@ -73,7 +75,7 @@ const STYLE = `
 .view-switcher summary::after { content: ""; width: 5px; height: 5px; flex: none; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg); }
 .view-switcher img { display: block; width: clamp(58px, 18vw, 154px); height: auto; }
 .view-switcher .view-links {
-  position: absolute; z-index: 15; inset: calc(100% + 2px) auto auto 0;
+  position: absolute; z-index: 65; inset: calc(100% + 2px) auto auto 0;
   display: grid; padding: 4px; width: 12rem; border: 1px solid #50535a; border-radius: 6px;
   background: #181b20; color: #f4f4f4; box-shadow: 0 6px 20px rgb(0 0 0 / .4);
 }
@@ -81,6 +83,31 @@ const STYLE = `
 .view-links a:is(:hover,:focus-visible) { background: #31353d; }
 .view-links a[aria-current="page"]::after { content: "✓"; color: #94bc61; }
 .view-links a.view-link-divider { border-top: 1px solid #42444a; }
+.view-links .view-section {
+  margin-top: 4px; padding: 8px 12px 4px; border-top: 1px solid #42444a;
+  font: 600 11px system-ui, sans-serif; letter-spacing: .04em; text-transform: uppercase; color: #9aa0ad;
+}
+.view-links button.view-engine {
+  display: flex; align-items: center; justify-content: space-between; width: 100%;
+  min-height: 40px; padding: 0 12px; border: 0; border-radius: 3px; background: transparent;
+  color: inherit; text-align: left; cursor: pointer; font: 500 13px system-ui, sans-serif;
+}
+.view-links button.view-engine:is(:hover,:focus-visible) { background: #31353d; }
+.view-links button.view-engine[aria-pressed="true"]::after { content: "✓"; color: #94bc61; }
+.view-engine-pill {
+  margin-left: 6px; padding: 3px 9px; border-radius: 999px;
+  background: #94bc6115; border: 1px solid #94bc6155; color: #b5d88a;
+  font: 500 12px "Open Sans", system-ui, sans-serif; white-space: nowrap;
+}
+.view-switcher:has(.view-engine-pill) .view-links {
+  width: min(17rem, 94vw); max-height: calc(100dvh - 4rem); overflow: auto;
+  padding: 6px; background: #171516; border-color: var(--line, #434343); border-radius: 10px;
+  box-shadow: 0 12px 32px #0008;
+}
+.view-switcher:has(.view-engine-pill) .view-links :is(a, button) { font-family: inherit; border-radius: 6px; }
+.view-switcher:has(.view-engine-pill) .view-links :is(a, button):is(:hover,:focus-visible) { background: #ffffff10; }
+.view-switcher:has(.view-engine-pill) button[aria-pressed="true"] { background: #94bc611a; color: #b5d88a; }
+@media (max-width: 65rem) { .view-engine-pill { display: none; } }
 `;
 
 export interface ViewSwitcherOptions {
@@ -115,6 +142,13 @@ export function addViewSwitcher(
   logo.width = 154;
   logo.height = 23;
   summary.append(logo);
+  if (isLinuxEmu()) {
+    const pill = document.createElement("span");
+    pill.className = "view-engine-pill";
+    pill.textContent = "x86_64 · Beta";
+    pill.title = "Running opt-in linuxemu x86_64 WebGPU engine (Beta — click to switch)";
+    summary.append(pill);
+  }
   const nav = document.createElement("nav");
   nav.className = "view-links";
   nav.setAttribute("aria-label", "Neurodesk interfaces");
@@ -185,6 +219,29 @@ export function addViewSwitcher(
   home.target = "_blank";
   home.rel = "noopener noreferrer";
   nav.append(home);
+
+  // Opt-in runtime engine toggle (stored in localStorage["neurodesktop-engine"])
+  const curEngine = getEngine();
+  const engHdr = document.createElement("div");
+  engHdr.className = "view-section";
+  engHdr.textContent = "Runtime Engine";
+  nav.append(engHdr);
+  for (const opt of [
+    { id: "unkernel" as const, label: "ARM64 (unkernel)" },
+    { id: "linuxemu" as const, label: "x86_64 WebGPU (Beta)" },
+  ]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "view-engine";
+    btn.textContent = opt.label;
+    btn.setAttribute("aria-pressed", String(curEngine === opt.id));
+    btn.addEventListener("click", () => {
+      if (curEngine === opt.id) { details.open = false; return; }
+      setEngine(opt.id, true);
+    });
+    nav.append(btn);
+  }
+
   details.append(summary, nav);
   document.addEventListener("pointerdown", event => {
     if (details.open && !details.contains(event.target as Node)) details.open = false;

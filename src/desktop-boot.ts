@@ -1,7 +1,12 @@
 import { Workspace } from "./app/files.ts";
 import { archiveOverlay, rawRoot } from "./archives/overlay.ts";
 import { setupCacheManager } from "./cache-manager.ts";
-import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
+import { availabilityFiles, createApplicationCatalog, createLinuxEmuApplicationCatalog } from "./applications.ts";
+import { isLinuxEmu, setEngine } from "./engine.ts";
+import { createKernel as createLinuxEmuKernel } from "./linuxemu/web.ts";
+import { attachLinuxEmuDesktopUi } from "./linuxemu/desktop-ui.ts";
+import { enableLinuxEmuTouchControls } from "./linuxemu/touch-controls.ts";
+import { installLinuxEmuModules } from "./linuxemu/modules.ts";
 import { transferIndicator } from "./transfers.ts";
 import { desktopImage } from "./desktop-image.ts";
 import {
@@ -50,8 +55,8 @@ const memoryFallbackMiB = Object.freeze([
  */
 export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
   const { appendLog } = shell;
-  const cacheManager = setupCacheManager(repository);
   const activity = transferIndicator();
+  const cacheManager = setupCacheManager(repository, activity);
 
   const desktop = document.querySelector<HTMLElement>("#desktop")!;
   const overlay = document.querySelector<HTMLElement>("#boot")!;
@@ -285,6 +290,14 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       progressBar.hidden = streamLabel.hidden = streamBar.hidden = true;
       overlay.hidden = false;
       retry.hidden = false;
+      if (isLinuxEmu() && !document.getElementById("fallback-unkernel")) {
+        const fallbackBtn = document.createElement("button");
+        fallbackBtn.id = "fallback-unkernel";
+        fallbackBtn.type = "button";
+        fallbackBtn.textContent = "Switch to ARM64 (unkernel)";
+        fallbackBtn.addEventListener("click", () => setEngine("unkernel", true), { once: true });
+        retry.insertAdjacentElement("afterend", fallbackBtn);
+      }
     };
 
     retry.addEventListener("click", () => location.reload(), { once: true });
@@ -301,6 +314,140 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       const cpus = await prepareCpus(appendLog);
       if (!cpus) return;
       progress.finish("workers");
+
+      // Opt-in linuxemu (x86_64 + pure-Ren WebGPU WM + OpenGL/Vulkan + Multi-vCPU SMP)
+      if (isLinuxEmu()) {
+        document.body.classList.add("engine-linuxemu");
+        const size = desktopSize(desktop);
+        const leVm = await createLinuxEmuKernel({
+          cpus,
+          display: size,
+          onProgress: (event) => {
+            bootActivity();
+            progress.kernel(event as unknown as import("unkernel/web").BootProgress);
+          },
+          signal: bootDeadline.signal,
+          log: (message) => appendLog(`${message}\n`),
+          ioActivity: activity,
+        });
+        vm = leVm as unknown as WorkerKernel;
+        void leVm.exited.then((result) => {
+          void cacheManager.vmStopped();
+          fail(new Error(`Neurodesktop (linuxemu) stopped (${result.reason ?? result.kind}).`));
+        });
+        const decoder = new TextDecoder();
+        void leVm.output
+          .pipeTo(
+            new WritableStream({
+              write: (bytes) => appendLog(decoder.decode(bytes, { stream: true })),
+              close: () => appendLog(decoder.decode()),
+            }),
+          )
+          .catch((error) => appendLog(`\n${errorText(error)}\n`));
+
+        starting = false;
+        clearTimeout(bootTimeout!);
+        const online = (await leVm.stats()).cpus;
+        const archEl = document.querySelector(".architecture");
+        if (archEl) archEl.textContent = "Linux x86_64";
+        document.querySelector("#memory")!.textContent = `x86_64 · ${leVm.memoryMiB} MiB · ${online} vCPU${online === 1 ? "" : "s"} · WebGPU`;
+        const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
+        await leVm.attachCanvas!(canvas);
+        attachDesktop(leVm, canvas, session.signal);
+        progress.finish("kernel", "vm", "guest", "desktop");
+
+        const card = document.querySelector<HTMLElement>("#desktop-ready")!;
+        let windowCount = 0;
+        function syncReadyCard() {
+          const busy = windowCount > 0;
+          if (busy && card.contains(document.activeElement)) canvas.focus({ preventScroll: true });
+          card.hidden = busy;
+        }
+        const ui = attachLinuxEmuDesktopUi(leVm, canvas, session.signal, appendLog);
+        enableLinuxEmuTouchControls(leVm, canvas, session.signal);
+        let resolveCatalog!: (cat: import("./applications.ts").ApplicationCatalog) => void;
+        let rejectCatalog!: (err: unknown) => void;
+        const catalogPromise = new Promise<import("./applications.ts").ApplicationCatalog>((res, rej) => {
+          resolveCatalog = res;
+          rejectCatalog = rej;
+        });
+        catalogPromise.catch(() => {});
+        await installLinuxEmuModules(leVm, {
+          getCatalog: () => catalogPromise,
+          resolveContainerRoot: (buildId, cvmfsRoot) => cacheManager.resolveContainerRoot(buildId, cvmfsRoot),
+          mountPath,
+        });
+        enableFolderSharing(vm, appendLog, session.signal);
+        overlay.hidden = true;
+
+        const announcement = document.querySelector<HTMLElement>("#desktop-ready-announcement")!;
+        for (const button of card.querySelectorAll<HTMLButtonElement>("[data-desktop-launch]")) {
+          const launcher = document.getElementById(button.dataset.desktopLaunch!);
+          button.addEventListener("click", () => launcher?.click(), { signal: session.signal });
+        }
+        document.body.setAttribute("data-desktop-ready", "");
+        announcement.textContent = "Desktop ready";
+        syncReadyCard();
+        const unsubscribe = leVm.onWindowCount?.((count) => {
+          windowCount = count;
+          syncReadyCard();
+        });
+        if (unsubscribe) session.signal.addEventListener("abort", unsubscribe, { once: true });
+        if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
+
+        // Connect live CVMFS and populate the full x86_64 Neurodesk application catalog
+        try {
+          const fs = await openCvmfs(session.signal);
+          session.signal.throwIfAborted();
+          repoStatus.textContent = "Mounting CVMFS…";
+          await leVm.mount(mountPath, fs as unknown as import("./linuxemu/types.ts").Fs, { readOnly: true });
+          await cacheManager.connected(leVm as unknown as KernelHandle, fs);
+          activeCvmfs = fs;
+          repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision} (x86_64)`;
+          const catalog = await createLinuxEmuApplicationCatalog(fs, mountPath, async (buildId, cvmfsRoot, launcher) => {
+            const croot = await cacheManager.resolveContainerRoot(buildId, cvmfsRoot);
+            if (launcher?.exec) {
+              const safeLabel = launcher.label.replace(/'/g, "'\\''");
+              const safeBuild = buildId.replace(/'/g, "'\\''");
+              const execCmd = launcher.exec.trim();
+              const isSimple = execCmd.length > 0 && !/[;|&<>`$\n]/.test(execCmd) && !/^[^\s]*=/.test(execCmd);
+              const runLine = isSimple
+                ? `set -- ${execCmd}; _bin=$(command -v "$1" 2>/dev/null || printf '%s' "$1"); shift; "$_bin" "$@"`
+                : execCmd;
+              await ui.openTerminal({
+                title: `${launcher.label} · ${buildId}`,
+                containerRoot: croot,
+                cmd: "/.singularity.d/actions/exec",
+                args: [
+                  "/bin/sh",
+                  "-c",
+                  `printf 'Launching %s (%s)...\\n' '${safeLabel}' '${safeBuild}'; export PATH="$PATH:/run/ren-apps"; export LD_LIBRARY_PATH="/run/ren-gl:/run/ren-vk\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"; cd /data; ${runLine}; rc=$?; if [ "$rc" -ne 0 ]; then printf '\\n[%s exited with code %d]\\n' '${safeLabel}' "$rc"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi; fi`,
+                ],
+              });
+            } else {
+              await ui.openTerminal({
+                title: `${buildId} (x86_64)`,
+                containerRoot: croot,
+                cmd: "/.singularity.d/actions/exec",
+                args: ["/bin/sh", "-c", 'export PATH="$PATH:/run/ren-apps"; export LD_LIBRARY_PATH="/run/ren-gl:/run/ren-vk${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; cd /data; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi'],
+              });
+            }
+          });
+          if (!session.signal.aborted) {
+            resolveCatalog(catalog);
+            cacheManager.desktopReady(catalog);
+          }
+        } catch (error) {
+          rejectCatalog(error);
+          if (!session.signal.aborted) {
+            cacheManager.disconnected();
+            repoStatus.textContent = "CVMFS unavailable";
+            appendLog(`\n${errorText(error)}\n`);
+          }
+        }
+        return;
+      }
+
       const image = await desktopImage(
         streamLabel,
         streamBar,

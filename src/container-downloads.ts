@@ -1,6 +1,7 @@
 import type { KernelHandle } from "unkernel/web";
-import { arm64Build, type Cvmfs } from "./cvmfs/filesystem.ts";
-import { GuestArchives } from "./archives/guest.ts";
+import type { CvmfsActivity } from "./cvmfs/activity.ts";
+import type { Cvmfs } from "./cvmfs/filesystem.ts";
+import { GuestArchives, matchesActiveArch } from "./archives/guest.ts";
 import { fileArchive, RemoteArchive } from "./archives/image.ts";
 import { acquireArchiveReadLock, ArchiveStorage } from "./archives/storage.ts";
 
@@ -32,6 +33,7 @@ export class ContainerDownloads {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private pageHideHandler?: () => void;
   private guest?: GuestArchives;
+  private readonly activity?: CvmfsActivity;
   private sessionGen = 0;
   private readonly storage = ArchiveStorage.open().catch(() => undefined);
   private readonly remote = new Map<string, RemoteArchive>();
@@ -49,7 +51,8 @@ export class ContainerDownloads {
   private readonly retryAfter = new Map<string, number>();
   private readonly preferred = new Map<string, Mirror>();
 
-  constructor(options?: { staleTimeoutMs?: number; heartbeatIntervalMs?: number }) {
+  constructor(options?: { activity?: CvmfsActivity; staleTimeoutMs?: number; heartbeatIntervalMs?: number }) {
+    this.activity = options?.activity;
     this.staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_REMOTE_STALE_MS;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
     this.remoteObserver = new ArchiveLibrary(() => this.storage, {
@@ -108,7 +111,7 @@ export class ContainerDownloads {
     }
     this.remoteUnsub = this.remoteObserver.subscribe((ev) => {
       const build = ev.build;
-      if (!arm64Build.test(build) || this.activeSaveOps.has(build)) return;
+      if (!matchesActiveArch(build) || this.activeSaveOps.has(build)) return;
       const seq = (this.remoteEventSeq.get(build) ?? 0) + 1;
       this.remoteEventSeq.set(build, seq);
       const done = typeof ev.done === "number" ? ev.done : 0;
@@ -247,6 +250,20 @@ export class ContainerDownloads {
     return activeImage(build);
   }
 
+  async resolveContainerRoot(build: string, cvmfsFallback: string): Promise<string> {
+    const guest = this.guest;
+    if (!guest || !matchesActiveArch(build)) return cvmfsFallback;
+    if (this.status(build).mode === "CVMFS") return cvmfsFallback;
+    const existing = guest.mountedPath(build);
+    if (existing) return existing;
+    try {
+      await this.resolve(build);
+      return guest.mountedPath(build) ?? cvmfsFallback;
+    } catch {
+      return cvmfsFallback;
+    }
+  }
+
   private async releaseReadLock(build: string): Promise<void> {
     const rel = this.readLocks.get(build);
     if (rel) {
@@ -260,7 +277,6 @@ export class ContainerDownloads {
     this.readLocks.clear();
     await Promise.all(pending.map((rel) => rel().catch(() => {})));
   }
-
   async connect(vm: KernelHandle, fs: Cvmfs) {
     const gen = ++this.sessionGen;
     const guest = new GuestArchives(vm);
@@ -269,7 +285,7 @@ export class ContainerDownloads {
     if (!storage || gen !== this.sessionGen || this.guest !== guest) return;
     for await (const build of storage.builds()) {
       if (gen !== this.sessionGen || this.guest !== guest) return;
-      if (!arm64Build.test(build)) continue;
+      if (!matchesActiveArch(build)) continue;
       let release: (() => Promise<void>) | undefined;
       try {
         const lock = await acquireArchiveReadLock(build);
@@ -370,7 +386,7 @@ export class ContainerDownloads {
   async start(build: string, action: "stream" | "save" | "cvmfs", mirror: Mirror, file?: File, automatic = false) {
     const guest = this.guest;
     const gen = this.sessionGen;
-    if (!guest || this.tasks.has(build) || !arm64Build.test(build)) return;
+    if (!guest || this.tasks.has(build) || !matchesActiveArch(build)) return;
     if (action === "save" && !file && !this.status(build).saved && this.status(build).mode === "auto") {
       // Selecting Save before launch also reuses ranges from earlier sessions,
       // and keeps demand reads on the archive while the full save is in flight.
@@ -403,7 +419,7 @@ export class ContainerDownloads {
         if (previous.saved) await storage?.enable(build, false);
         final = { state: "idle", mode: "CVMFS" };
       } else if (action === "stream") {
-        const source = await RemoteArchive.open(chosen, job.signal);
+        const source = await RemoteArchive.open(chosen, job.signal, undefined, this.activity);
         job.signal.throwIfAborted();
         if (gen !== this.sessionGen || this.guest !== guest) throw new Error("Session disconnected.");
         await guest.use(build, source);

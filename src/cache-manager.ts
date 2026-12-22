@@ -2,6 +2,7 @@ import type { KernelHandle } from "unkernel/web";
 import type { ApplicationBuild, ApplicationCatalog } from "./applications.ts";
 import { setupApplicationLibrary } from "./application-library.ts";
 import { ContainerDownloads } from "./container-downloads.ts";
+import type { CvmfsActivity } from "./cvmfs/activity.ts";
 import {
   DiskCache,
   getCvmfsBudgetPreset,
@@ -15,7 +16,7 @@ import { formatBytes } from "./transfers.ts";
 
 const number = new Intl.NumberFormat();
 
-export function setupCacheManager(repository: string) {
+export function setupCacheManager(repository: string, activity?: CvmfsActivity) {
   const dialog = document.querySelector<HTMLDialogElement>("#cache-manager")!;
   const element = <T extends HTMLElement>(id: string) => dialog.querySelector<T>("#cache-" + id)!;
   const previous = element<HTMLButtonElement>("prev");
@@ -31,7 +32,7 @@ export function setupCacheManager(repository: string) {
     diskError = `Browser storage is unavailable: ${String(error)}`;
     return undefined;
   });
-  const downloads = new ContainerDownloads();
+  const downloads = new ContainerDownloads({ activity });
   const prefix = element<HTMLInputElement>("filter");
   const pages: (EntryCursor | undefined)[] = [undefined];
   let lastKey: EntryCursor | undefined;
@@ -164,6 +165,7 @@ export function setupCacheManager(repository: string) {
   return {
     storage,
     resolveImage: (build: string) => downloads.resolve(build),
+    resolveContainerRoot: (build: string, fallback: string) => downloads.resolveContainerRoot(build, fallback),
     async connected(vm: KernelHandle, filesystem: Cvmfs) { await downloads.connect(vm, filesystem); library.refreshDownloads(); },
     disconnected() {
       downloads.disconnect();

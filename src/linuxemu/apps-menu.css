@@ -1,0 +1,1271 @@
+/* =========================================================================
+   Scoped Linuxemu Applications Menu (Astra 6.3 Design Specification)
+   Strictly scoped under body.engine-linuxemu so ARM64 unkernel is untouched.
+   ========================================================================= */
+
+body.engine-linuxemu #apps-open[data-open="true"] {
+  background: rgba(148, 188, 97, 0.14) !important;
+  color: var(--nd-text) !important;
+}
+body.engine-linuxemu #apps-open[data-open="true"] svg {
+  color: var(--nd-olive);
+}
+
+body.engine-linuxemu #apps {
+  position: fixed;
+  margin: 0;
+  padding: 0;
+  inset: auto;
+  left: var(--nd-apps-left, 16px);
+  bottom: var(--nd-apps-bottom, 60px);
+  width: min(1080px, calc(100vw - 32px));
+  height: min(680px, calc(100dvh - 80px - env(safe-area-inset-bottom, 0px)));
+  max-width: none;
+  max-height: none;
+  background: #1B1A1C;
+  color: var(--nd-text);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+body.engine-linuxemu #apps[open] {
+  display: flex;
+  flex-direction: column;
+  animation: nd-apps-in 160ms ease-out;
+}
+
+body.engine-linuxemu #apps::backdrop {
+  background: rgba(0, 0, 0, 0.18);
+  backdrop-filter: none;
+}
+
+@keyframes nd-apps-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.engine-linuxemu #apps[open] { animation: none; }
+}
+
+body.engine-linuxemu #apps :focus-visible {
+  outline: 2px solid #94BC61;
+  outline-offset: 2px;
+}
+
+/* --- Header (60px) --- */
+body.engine-linuxemu .nd-apps-header {
+  flex: none;
+  height: 60px;
+  display: grid;
+  grid-template-columns: 244px minmax(0, 1fr) auto;
+  align-items: center;
+  background: #1B1A1C;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  padding: 0 14px 0 0;
+}
+
+body.engine-linuxemu .nd-apps-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 18px;
+  margin: 0;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  color: var(--nd-text);
+}
+
+body.engine-linuxemu .nd-apps-title svg {
+  width: 18px;
+  height: 18px;
+  color: var(--nd-olive);
+  flex: none;
+}
+
+body.engine-linuxemu .nd-apps-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: min(480px, 100%);
+  padding-left: 12px;
+}
+
+body.engine-linuxemu .nd-apps-search-icon {
+  position: absolute;
+  left: 23px;
+  width: 15px;
+  height: 15px;
+  color: var(--nd-muted);
+  pointer-events: none;
+}
+
+body.engine-linuxemu .nd-apps-search {
+  width: 100%;
+  height: 36px;
+  padding: 0 32px 0 34px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #171618;
+  color: var(--nd-text);
+  font: 400 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  transition: border-color 110ms ease, background-color 110ms ease;
+}
+
+body.engine-linuxemu .nd-apps-search::placeholder {
+  color: var(--nd-muted);
+}
+
+body.engine-linuxemu .nd-apps-search:focus {
+  border-color: rgba(148, 188, 97, 0.55);
+  background: #141315;
+}
+
+body.engine-linuxemu .nd-apps-search::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+body.engine-linuxemu .nd-apps-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nd-muted);
+  cursor: pointer;
+}
+body.engine-linuxemu .nd-apps-search-clear svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+body.engine-linuxemu .nd-apps-search-clear[hidden] { display: none; }
+body.engine-linuxemu .nd-apps-search-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--nd-text);
+}
+
+body.engine-linuxemu .nd-apps-close {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nd-secondary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+body.engine-linuxemu .nd-apps-close svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+body.engine-linuxemu .nd-apps-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--nd-text);
+}
+
+/* --- 3-Pane Body --- */
+body.engine-linuxemu .nd-apps-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 244px 308px minmax(0, 1fr);
+}
+
+/* --- Pane A: Categories (244px) --- */
+body.engine-linuxemu .nd-apps-cats {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #181719;
+  border-right: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+body.engine-linuxemu .nd-apps-quick {
+  flex: none;
+  padding: 10px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+body.engine-linuxemu .nd-apps-cat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+body.engine-linuxemu .nd-apps-cat-group-label {
+  margin: 14px 8px 6px;
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-apps-cat-group:first-child .nd-apps-cat-group-label {
+  margin-top: 8px;
+}
+
+body.engine-linuxemu .nd-apps-cat-btn {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nd-secondary);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+body.engine-linuxemu .nd-apps-quick .nd-apps-cat-btn {
+  min-height: 36px;
+}
+body.engine-linuxemu .nd-apps-cat-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--nd-muted);
+  transition: color 110ms ease;
+}
+body.engine-linuxemu .nd-apps-cat-label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+body.engine-linuxemu .nd-apps-cat-count {
+  flex: none;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-apps-cat-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--nd-text);
+}
+body.engine-linuxemu .nd-apps-cat-btn:hover svg {
+  color: var(--nd-secondary);
+}
+body.engine-linuxemu .nd-apps-cat-btn[aria-current="true"] {
+  background: rgba(148, 188, 97, 0.12);
+  color: #D1E8B5;
+}
+body.engine-linuxemu .nd-apps-cat-btn[aria-current="true"]:hover {
+  background: rgba(148, 188, 97, 0.16);
+}
+body.engine-linuxemu .nd-apps-cat-btn[aria-current="true"] svg {
+  color: var(--nd-olive);
+}
+body.engine-linuxemu .nd-apps-cat-btn[aria-current="true"] .nd-apps-cat-count {
+  color: #B9DB92;
+}
+
+body.engine-linuxemu .nd-apps-cat-footer {
+  flex: none;
+  padding: 8px 10px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+body.engine-linuxemu .nd-apps-cache-btn {
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--nd-muted);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+body.engine-linuxemu .nd-apps-cache-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+body.engine-linuxemu .nd-apps-cache-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--nd-text);
+}
+
+/* Inline category dropdown (visible only below 980px) */
+body.engine-linuxemu .nd-apps-cat-select-wrap {
+  display: none;
+  padding: 8px 10px 0;
+}
+body.engine-linuxemu .nd-apps-cat-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 32px 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: #171618;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23A9A9A6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 8 4.5 4.5L14.5 8'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--nd-text);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* --- Pane B: Applications List (308px) --- */
+body.engine-linuxemu .nd-apps-list-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #1B1A1C;
+  border-right: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+body.engine-linuxemu .nd-apps-summary {
+  flex: none;
+  height: 36px;
+  padding: 0 14px;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nd-muted);
+  font-variant-numeric: tabular-nums;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+body.engine-linuxemu .nd-apps-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 6px 8px 10px;
+  list-style: none;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+body.engine-linuxemu .nd-apps-row {
+  position: relative;
+  width: 100%;
+  height: 48px;
+  min-height: 48px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--nd-text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+body.engine-linuxemu .nd-apps-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+body.engine-linuxemu .nd-apps-row[aria-selected="true"] {
+  background: rgba(148, 188, 97, 0.11);
+  color: var(--nd-text);
+}
+
+body.engine-linuxemu .nd-apps-row[aria-selected="true"]:hover {
+  background: rgba(148, 188, 97, 0.16);
+}
+
+body.engine-linuxemu .nd-apps-row[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 22px;
+  border-radius: 2px;
+  background: #94BC61;
+}
+
+body.engine-linuxemu .nd-apps-row-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--nd-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.engine-linuxemu .nd-apps-row-badges {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+body.engine-linuxemu .nd-apps-gui-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--nd-secondary);
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+body.engine-linuxemu .nd-apps-row[aria-selected="true"] .nd-apps-gui-badge {
+  background: rgba(148, 188, 97, 0.16);
+  border-color: rgba(148, 188, 97, 0.28);
+  color: #D1E8B5;
+}
+
+body.engine-linuxemu .nd-apps-saved-ico {
+  width: 14px;
+  height: 14px;
+  color: #94BC61;
+  flex: none;
+}
+
+/* --- Icon Tiles (Row 32px, Hero 60px, Launcher Menu 24px) --- */
+body.engine-linuxemu .nd-icon-tile {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+  background: rgba(255, 255, 255, 0.06);
+  box-sizing: border-box;
+}
+
+body.engine-linuxemu .nd-icon-tile--row {
+  width: 32px;
+  height: 32px;
+  padding: 4px;
+  border-radius: 8px;
+}
+
+body.engine-linuxemu .nd-icon-tile--hero {
+  width: 60px;
+  height: 60px;
+  padding: 7px;
+  border-radius: 14px;
+}
+
+body.engine-linuxemu .nd-icon-tile--menu {
+  width: 24px;
+  height: 24px;
+  padding: 3px;
+  border-radius: 6px;
+}
+
+body.engine-linuxemu .nd-icon-tile[data-state="loaded"] {
+  background: #EAEAE7;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+body.engine-linuxemu .nd-icon-tile[data-state="loaded"][data-dark-logo="true"] {
+  background: #414043;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+body.engine-linuxemu .nd-icon-tile[data-state="loading"]::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+body.engine-linuxemu .nd-icon-tile[data-state="fallback"] {
+  background: #303331;
+  box-shadow: inset 0 0 0 1px rgba(148, 188, 97, 0.18);
+  color: #B9DB92;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+}
+body.engine-linuxemu .nd-icon-tile--row[data-state="fallback"] { font-size: 12px; }
+body.engine-linuxemu .nd-icon-tile--hero[data-state="fallback"] { font-size: 21px; }
+body.engine-linuxemu .nd-icon-tile--menu[data-state="fallback"] { font-size: 10px; }
+
+body.engine-linuxemu .nd-icon-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* Loading skeleton & empty states */
+body.engine-linuxemu .nd-apps-skeleton {
+  height: 48px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+body.engine-linuxemu .nd-apps-skeleton-box {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+}
+body.engine-linuxemu .nd-apps-skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+body.engine-linuxemu .nd-apps-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-apps-empty svg {
+  width: 24px;
+  height: 24px;
+  color: var(--nd-muted);
+  opacity: 0.7;
+}
+body.engine-linuxemu .nd-apps-empty p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--nd-secondary);
+}
+
+/* --- Pane C: Selected Application Detail --- */
+body.engine-linuxemu .nd-apps-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  background: #201F21;
+  padding: 22px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+body.engine-linuxemu .nd-apps-back {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 4px 10px 4px 4px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nd-olive-text);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+}
+body.engine-linuxemu .nd-apps-back svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+body.engine-linuxemu .nd-apps-back:hover {
+  background: rgba(148, 188, 97, 0.1);
+}
+
+body.engine-linuxemu .nd-apps-detail-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--nd-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+body.engine-linuxemu .nd-apps-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+body.engine-linuxemu .nd-apps-hero-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+body.engine-linuxemu .nd-apps-hero-name {
+  margin: 0;
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  color: var(--nd-text);
+  overflow-wrap: anywhere;
+}
+
+body.engine-linuxemu .nd-apps-hero-cats {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--nd-muted);
+}
+
+body.engine-linuxemu .nd-apps-desc-wrap {
+  margin-top: 12px;
+}
+
+body.engine-linuxemu .nd-apps-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--nd-secondary);
+}
+body.engine-linuxemu .nd-apps-desc.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+body.engine-linuxemu .nd-apps-text-btn {
+  margin-top: 4px;
+  padding: 0;
+  min-height: 22px;
+  border: 0;
+  background: transparent;
+  color: var(--nd-olive-text);
+  font: 500 12px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer;
+}
+body.engine-linuxemu .nd-apps-text-btn[hidden] {
+  display: none;
+}
+body.engine-linuxemu .nd-apps-text-btn:hover {
+  color: var(--nd-olive-bright);
+  text-decoration: underline;
+}
+
+/* --- Launch Actions Row --- */
+body.engine-linuxemu .nd-apps-actions {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+body.engine-linuxemu .nd-btn {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--nd-text);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+body.engine-linuxemu .nd-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+body.engine-linuxemu .nd-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+body.engine-linuxemu .nd-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+body.engine-linuxemu .nd-btn--primary {
+  background: #94BC61;
+  border-color: #94BC61;
+  color: #17200F;
+  font-weight: 600;
+}
+body.engine-linuxemu .nd-btn--primary:hover:not(:disabled) {
+  background: #A6CB76;
+  border-color: #A6CB76;
+  color: #17200F;
+}
+
+body.engine-linuxemu .nd-btn--compact {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+/* Split launcher button */
+body.engine-linuxemu .nd-split-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+body.engine-linuxemu .nd-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 12px;
+}
+body.engine-linuxemu .nd-split-toggle {
+  width: 32px;
+  padding: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid rgba(23, 32, 15, 0.22);
+}
+
+body.engine-linuxemu .nd-split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 5px;
+  border-radius: 11px;
+  background: #242326;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+body.engine-linuxemu .nd-split-menu[hidden] { display: none; }
+
+body.engine-linuxemu .nd-split-item {
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nd-text);
+  font: 500 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+body.engine-linuxemu .nd-split-item:hover {
+  background: rgba(148, 188, 97, 0.14);
+  color: #D1E8B5;
+}
+
+/* --- Build Selector Row --- */
+body.engine-linuxemu .nd-apps-build-row {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+body.engine-linuxemu .nd-apps-build-row label {
+  flex: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--nd-muted);
+}
+
+body.engine-linuxemu .nd-apps-build-select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 32px 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: #171618;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23A9A9A6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 8 4.5 4.5L14.5 8'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--nd-text);
+  font: 400 13px/18px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+body.engine-linuxemu .nd-apps-build-select:disabled {
+  opacity: 0.72;
+  cursor: default;
+  background-image: none;
+  padding-right: 10px;
+}
+
+body.engine-linuxemu .nd-apps-build-id {
+  margin: 6px 0 0 42px;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--nd-muted);
+  overflow-wrap: anywhere;
+}
+
+/* --- Container Source Card --- */
+body.engine-linuxemu .nd-source-card {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+body.engine-linuxemu .nd-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+body.engine-linuxemu .nd-source-head h4 {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--nd-text);
+}
+
+body.engine-linuxemu .nd-source-cache-inline {
+  display: none;
+}
+
+body.engine-linuxemu .nd-source-status-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--nd-secondary);
+}
+
+body.engine-linuxemu .nd-source-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94BC61;
+  flex: none;
+}
+body.engine-linuxemu .nd-source-card[data-download="error"] .nd-source-dot {
+  background: #F0AAA5;
+}
+body.engine-linuxemu .nd-source-card[data-download="error"] .nd-source-status-text {
+  color: #F0AAA5;
+}
+
+body.engine-linuxemu .nd-source-size {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--nd-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+body.engine-linuxemu .nd-source-progress-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+body.engine-linuxemu .nd-source-progress-wrap[hidden] { display: none; }
+
+body.engine-linuxemu .nd-source-progress {
+  width: 100%;
+  height: 4px;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+body.engine-linuxemu .nd-source-progress::-webkit-progress-bar {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+}
+body.engine-linuxemu .nd-source-progress::-webkit-progress-value {
+  background: #94BC61;
+  border-radius: 999px;
+}
+body.engine-linuxemu .nd-source-progress::-moz-progress-bar {
+  background: #94BC61;
+  border-radius: 999px;
+}
+
+body.engine-linuxemu .nd-source-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--nd-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+body.engine-linuxemu .nd-source-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+body.engine-linuxemu .nd-more-toggle svg {
+  width: 13px;
+  height: 13px;
+  transition: transform 120ms ease;
+}
+body.engine-linuxemu .nd-more-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+body.engine-linuxemu .nd-source-more {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+body.engine-linuxemu .nd-source-more[hidden] { display: none; }
+
+body.engine-linuxemu .nd-source-more-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.engine-linuxemu .nd-source-mirror-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-source-mirror-row[hidden] { display: none; }
+body.engine-linuxemu .nd-source-mirror-row select {
+  flex: 1;
+  height: 30px;
+  padding: 0 28px 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: #171618;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23A9A9A6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 8 4.5 4.5L14.5 8'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 13px 13px;
+  appearance: none;
+  -webkit-appearance: none;
+  color: var(--nd-text);
+  font-size: 12px;
+}
+
+body.engine-linuxemu .nd-source-import {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-source-import[hidden] { display: none; }
+body.engine-linuxemu .nd-source-s3-link {
+  color: var(--nd-olive-text);
+  text-decoration: none;
+  font-weight: 500;
+}
+body.engine-linuxemu .nd-source-s3-link:hover {
+  color: var(--nd-olive-bright);
+  text-decoration: underline;
+}
+
+/* --- Commands Section --- */
+body.engine-linuxemu .nd-cmds-section {
+  margin-top: 16px;
+}
+
+body.engine-linuxemu .nd-cmds-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+body.engine-linuxemu .nd-cmds-head h4 {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--nd-text);
+  font-variant-numeric: tabular-nums;
+}
+
+body.engine-linuxemu .nd-cmds-filter {
+  width: 140px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #171618;
+  color: var(--nd-text);
+  font: 400 12px/16px "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+body.engine-linuxemu .nd-cmds-filter::placeholder {
+  color: var(--nd-muted);
+}
+
+body.engine-linuxemu .nd-cmds-status {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--nd-muted);
+}
+body.engine-linuxemu .nd-cmds-status[hidden] { display: none; }
+
+body.engine-linuxemu .nd-cmds-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body.engine-linuxemu .nd-cmds-list li {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--nd-secondary);
+}
+
+/* --- Citation Disclosure --- */
+body.engine-linuxemu .nd-citation {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+body.engine-linuxemu .nd-citation[hidden] { display: none; }
+
+body.engine-linuxemu .nd-citation summary {
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--nd-muted);
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+body.engine-linuxemu .nd-citation summary::-webkit-details-marker { display: none; }
+body.engine-linuxemu .nd-citation summary::before {
+  content: "▸";
+  font-size: 11px;
+  transition: transform 110ms ease;
+}
+body.engine-linuxemu .nd-citation[open] summary::before {
+  transform: rotate(90deg);
+}
+body.engine-linuxemu .nd-citation summary:hover {
+  color: var(--nd-secondary);
+}
+body.engine-linuxemu .nd-citation p {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--nd-secondary);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+/* --- Responsive Breakpoints (Astra §1) --- */
+@media (max-width: 1120px) {
+  body.engine-linuxemu .nd-apps-header {
+    grid-template-columns: 224px minmax(0, 1fr) auto;
+  }
+  body.engine-linuxemu .nd-apps-body {
+    grid-template-columns: 224px 284px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 979px) {
+  body.engine-linuxemu .nd-apps-header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 12px;
+  }
+  body.engine-linuxemu .nd-apps-body {
+    grid-template-columns: 280px minmax(0, 1fr);
+  }
+  body.engine-linuxemu .nd-apps-cats {
+    display: none;
+  }
+  body.engine-linuxemu .nd-apps-cat-select-wrap {
+    display: block;
+  }
+  body.engine-linuxemu .nd-source-cache-inline {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 759px) {
+  body.engine-linuxemu #apps {
+    left: 8px !important;
+    width: calc(100vw - 16px);
+    height: calc(100dvh - 68px - env(safe-area-inset-bottom, 0px));
+  }
+  body.engine-linuxemu .nd-apps-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 0 10px;
+  }
+  body.engine-linuxemu .nd-apps-title {
+    display: none;
+  }
+  body.engine-linuxemu .nd-apps-search-wrap {
+    padding-left: 0;
+    width: 100%;
+  }
+  body.engine-linuxemu .nd-apps-search-icon {
+    left: 11px;
+  }
+  body.engine-linuxemu .nd-apps-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  body.engine-linuxemu #apps[data-view="list"] .nd-apps-detail {
+    display: none;
+  }
+  body.engine-linuxemu #apps[data-view="detail"] .nd-apps-list-pane {
+    display: none;
+  }
+  body.engine-linuxemu #apps[data-view="detail"] .nd-apps-back {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 519px) {
+  body.engine-linuxemu #apps {
+    left: 0 !important;
+    width: 100vw;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: 12px 12px 0 0;
+    bottom: var(--nd-apps-bottom-flush, 48px);
+    height: calc(100dvh - 48px - env(safe-area-inset-bottom, 0px));
+  }
+  body.engine-linuxemu .nd-apps-row {
+    min-height: 48px;
+  }
+  body.engine-linuxemu .nd-btn,
+  body.engine-linuxemu .nd-btn--compact {
+    min-height: 44px;
+    height: 44px;
+  }
+  body.engine-linuxemu .nd-apps-search,
+  body.engine-linuxemu .nd-apps-cat-select,
+  body.engine-linuxemu .nd-apps-build-select,
+  body.engine-linuxemu .nd-cmds-filter,
+  body.engine-linuxemu .nd-source-mirror-row select {
+    min-height: 44px;
+    height: 44px;
+  }
+  body.engine-linuxemu .nd-apps-search {
+    padding-right: 44px;
+  }
+  body.engine-linuxemu .nd-apps-search-clear {
+    right: 0;
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  body.engine-linuxemu .nd-split-toggle {
+    width: 44px;
+    min-width: 44px;
+  }
+  body.engine-linuxemu .nd-split-item {
+    min-height: 44px;
+  }
+  body.engine-linuxemu .nd-source-s3-link,
+  body.engine-linuxemu .nd-citation summary {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+  body.engine-linuxemu .nd-apps-close {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  body.engine-linuxemu .nd-apps-back,
+  body.engine-linuxemu .nd-apps-text-btn,
+  body.engine-linuxemu .nd-source-cache-inline {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+  body.engine-linuxemu .nd-apps-text-btn[hidden] {
+    display: none;
+  }
+  body.engine-linuxemu .nd-apps-header {
+    height: 64px;
+  }
+}

@@ -42,6 +42,9 @@ export class ArchiveSource {
   private readonly fetcher: typeof fetch;
   private alternate?: string;
   private resolved?: string;
+  static urls(s: ArchiveSource): { resolved?: string; alternate?: string } {
+    return { resolved: s.resolved, alternate: s.alternate };
+  }
   constructor(build: string, mirror: Mirror, fetcher: typeof fetch = fetch) {
     this.fetcher = fetcher;
     const name = encodeURIComponent(build) + ".simg";

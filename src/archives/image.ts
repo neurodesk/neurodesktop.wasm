@@ -1,24 +1,35 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { WINDOW, type ArchiveSource } from "./source.ts";
+import { activeArch, isLinuxEmu } from "../engine.ts";
+import { trackDownload, type CvmfsActivity } from "../cvmfs/activity.ts";
+import { ArchiveSource, WINDOW } from "./source.ts";
 import { ArchiveRanges } from "./ranges.ts";
 import { readBytes } from "../cvmfs/objects.ts";
+
+import type { SifWorkerDescriptor } from "../linuxemu/io.worker.ts";
 
 export interface Archive {
   size: number;
   read(offset: number, length: number): Promise<Uint8Array<ArrayBuffer>>;
+  workerDescriptor?(): SifWorkerDescriptor;
 }
 
-export const MIRROR_WINDOW = 512 * 1024;
+export const MIRROR_WINDOW = 128 * 1024;
+export const LINUXEMU_MIRROR_WINDOW = 256 * 1024;
 
 export function fileArchive(file: Blob): Archive {
-  return { size: file.size, read: async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()) };
+  return {
+    size: file.size,
+    read: async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()),
+    workerDescriptor: () => ({ kind: "blob", blob: file, size: file.size }),
+  };
 }
 
-export async function systemPartition(image: Archive) {
+export async function systemPartition(image: Archive, arch: "arm64" | "x86_64" = activeArch()) {
+  const sifArch = arch === "x86_64" ? "02\0" : "04\0";
   const head = await image.read(0, 128);
   const text = new TextDecoder();
-  if (head.length !== 128 || text.decode(head.subarray(32, 48)) !== "SIF_MAGIC\x0001\x0004\x00") {
-    throw new Error("Expected an arm64 Apptainer SIF image.");
+  if (head.length !== 128 || text.decode(head.subarray(32, 48)) !== `SIF_MAGIC\x0001\x00${sifArch}`) {
+    throw new Error(`Expected an ${arch} Apptainer SIF image.`);
   }
   const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
   const count = Number(view.getBigUint64(88, true));
@@ -34,7 +45,7 @@ export async function systemPartition(image: Archive) {
   for (let pos = 0; pos < table.byteLength; pos += stride) {
     if (!table[pos + 4] || descriptors.getUint32(pos, true) !== 0x4004 ||
         descriptors.getUint32(pos + 201, true) !== 1 || descriptors.getUint32(pos + 205, true) !== 2 ||
-        text.decode(table.subarray(pos + 209, pos + 212)) !== "04\0") continue;
+        text.decode(table.subarray(pos + 209, pos + 212)) !== sifArch) continue;
     const offset = Number(descriptors.getBigUint64(pos + 17, true));
     const size = Number(descriptors.getBigUint64(pos + 25, true));
     if (offset < data || size < 96 || offset + size > image.size) break;
@@ -43,27 +54,31 @@ export async function systemPartition(image: Archive) {
     if (sb.getUint32(0, true) !== 0x73717368 || sb.getUint16(28, true) !== 4 || sb.getBigUint64(40, true) > BigInt(size)) break;
     return { offset, size };
   }
-  throw new Error("Missing or invalid arm64 SquashFS system partition.");
+  throw new Error(`Missing or invalid ${arch} SquashFS system partition.`);
 }
 
-async function windowFrom(source: ArchiveSource, start: number, length: number, signal?: AbortSignal) {
-  const deadline = AbortSignal.timeout(60_000);
-  const { response: result, manifest, resolvedUrl } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
-  const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(result.headers.get("Content-Range") ?? "");
-  const etag = manifest?.digest ?? result.headers.get("ETag");
-  const size = Number(manifest?.size ?? range?.[3]);
-  const end = Math.min(start + length, size) - 1;
-  if (result.status !== 206 || !result.body || (!range && !manifest) || !etag || etag.startsWith("W/") ||
-      !Number.isSafeInteger(size) || size <= start || (range && (Number(range[1]) !== start || Number(range[2]) !== end || Number(range[3]) !== size))) {
-    await result.body?.cancel();
-    throw new Error("The archive mirror must support byte ranges and expose Content-Range and a strong ETag.");
-  }
-  const bytes = await readBytes(result.body, end - start + 1);
-  if (bytes.length !== end - start + 1) throw new Error("Truncated archive range.");
-  if (manifest && bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== manifest.blocks[start / WINDOW]) {
-    throw new Error("Archive range failed its published SHA-256 check.");
-  }
-  return { bytes, size, etag, resolvedUrl };
+async function windowFrom(source: ArchiveSource, start: number, length: number, signal?: AbortSignal, activity?: CvmfsActivity) {
+  const name = decodeURIComponent(source.key.split("/").pop() || "archive.simg");
+  const label = `simg/${name}`;
+  return trackDownload(activity, label, async (receive) => {
+    const deadline = AbortSignal.timeout(60_000);
+    const { response: result, manifest, resolvedUrl } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(result.headers.get("Content-Range") ?? "");
+    const etag = manifest?.digest ?? result.headers.get("ETag");
+    const size = Number(manifest?.size ?? range?.[3]);
+    const end = Math.min(start + length, size) - 1;
+    if (result.status !== 206 || !result.body || (!range && !manifest) || !etag || etag.startsWith("W/") ||
+        !Number.isSafeInteger(size) || size <= start || (range && (Number(range[1]) !== start || Number(range[2]) !== end || Number(range[3]) !== size))) {
+      await result.body?.cancel();
+      throw new Error("The archive mirror must support byte ranges and expose Content-Range and a strong ETag.");
+    }
+    const bytes = await readBytes(result.body, end - start + 1, receive);
+    if (bytes.length !== end - start + 1) throw new Error("Truncated archive range.");
+    if (manifest && bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== manifest.blocks[start / WINDOW]) {
+      throw new Error("Archive range failed its published SHA-256 check.");
+    }
+    return { bytes, size, etag, resolvedUrl };
+  });
 }
 
 /** A loop-device backing file. Nearby kernel reads share one compressed window. */
@@ -77,12 +92,14 @@ export class RemoteArchive implements Archive {
   readonly ranges: ArchiveRanges;
   private readonly windowSize: number;
   private readonly lifetimeSignal?: AbortSignal;
+  private readonly activity?: CvmfsActivity;
 
   private constructor(
     source: ArchiveSource,
     first: Awaited<ReturnType<typeof windowFrom>>,
     windowSize: number,
     lifetimeSignal?: AbortSignal,
+    activity?: CvmfsActivity,
   ) {
     this.source = source;
     this.size = first.size;
@@ -90,6 +107,7 @@ export class RemoteArchive implements Archive {
     this.resolvedUrl = first.resolvedUrl;
     this.windowSize = windowSize;
     this.lifetimeSignal = lifetimeSignal;
+    this.activity = activity;
     // Different window sizes and unindexed effective URLs must not overwrite each other's saved ranges.
     // Version unindexed keys ("v2/") so pre-Wave-Z alternate ranges cached under the primary URL are never reused.
     const layout = windowSize === WINDOW ? "" : "/" + windowSize;
@@ -99,15 +117,36 @@ export class RemoteArchive implements Archive {
     this.windows.set(0, first.bytes);
   }
 
-  static async open(source: ArchiveSource, signal: AbortSignal, lifetimeSignal?: AbortSignal) {
+  static async open(source: ArchiveSource, signal: AbortSignal, lifetimeSignal?: AbortSignal, activity?: CvmfsActivity) {
     // Indexed archives are verified against their published 4 MiB hashes.
     // Smaller windows cut overfetch for sparse reads from a direct mirror.
-    const windowSize = source.manifest ? WINDOW : MIRROR_WINDOW;
+    const windowSize = source.manifest ? WINDOW : (isLinuxEmu() ? LINUXEMU_MIRROR_WINDOW : MIRROR_WINDOW);
     const combined = lifetimeSignal ? AbortSignal.any([signal, lifetimeSignal]) : signal;
-    const first = await windowFrom(source, 0, windowSize, combined);
-    const archive = new RemoteArchive(source, first, windowSize, lifetimeSignal);
+    const first = await windowFrom(source, 0, windowSize, combined, activity);
+    const archive = new RemoteArchive(source, first, windowSize, lifetimeSignal, activity);
     await archive.ranges.write(0, first.bytes);
     return archive;
+  }
+
+  workerDescriptor(): SifWorkerDescriptor {
+    const layout = this.windowSize === WINDOW ? "" : "/" + this.windowSize;
+    const versionPrefix = this.source.manifest ? "" : "v2/";
+    const name = decodeURIComponent(this.source.key.split("/").pop() || "archive.simg");
+    const win0 = this.windows.get(0);
+    const { resolved, alternate } = ArchiveSource.urls(this.source);
+    return {
+      kind: "remote",
+      key: this.source.manifest ? this.source.key : this.resolvedUrl,
+      resolved: resolved ?? this.resolvedUrl,
+      alternate,
+      size: this.size,
+      etag: this.etag,
+      windowSize: this.windowSize,
+      manifestBlocks: this.source.manifest?.blocks,
+      cacheVersion: versionPrefix + this.etag + "/" + this.size + layout,
+      label: `simg/${name}`,
+      initialWindow0: win0 ? win0.slice() : undefined,
+    };
   }
 
   private async fetchWindowWithRetry(start: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -116,7 +155,7 @@ export class RemoteArchive implements Archive {
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       this.lifetimeSignal?.throwIfAborted();
       try {
-        const result = await windowFrom(this.source, start, this.windowSize, this.lifetimeSignal);
+        const result = await windowFrom(this.source, start, this.windowSize, this.lifetimeSignal, this.activity);
         if (
           result.size !== this.size ||
           result.etag !== this.etag ||

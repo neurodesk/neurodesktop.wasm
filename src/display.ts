@@ -1,4 +1,5 @@
 import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/web";
+import type { KernelHandle as LinuxEmuHandle } from "./linuxemu/types.ts";
 
 export interface DesktopSizeOptions {
   /** `"fit"` caps to 1440×900 (default); `"1:1"` uses bounded HiDPI physical pixels (DPR <= maxDpr). */
@@ -9,6 +10,12 @@ export interface DesktopSizeOptions {
 
 export function desktopSize(element: HTMLElement, options: DesktopSizeOptions = {}) {
   const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
+  if (typeof document !== "undefined" && document.body?.classList.contains("engine-linuxemu")) {
+    return {
+      width: Math.max(320, Math.min(2560, Math.round(width))),
+      height: Math.max(200, Math.min(1600, Math.round(height))),
+    };
+  }
   if (options.scaleMode === "1:1") {
     const rawDpr =
       typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
@@ -55,13 +62,17 @@ export interface AttachedDesktop {
 }
 
 export function attachDesktop(
-  vm: WorkerKernel,
+  vm: WorkerKernel | LinuxEmuHandle,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
   options: DesktopOptions = {},
 ): AttachedDesktop {
-  const ctx = canvas.getContext("2d", { alpha: false })!;
-  const gpu = vm.gl?.gpu;
+  const isWebGpuDirect = typeof (vm as LinuxEmuHandle).attachCanvas === "function";
+  const ctx = isWebGpuDirect ? null : canvas.getContext("2d", { alpha: false })!;
+  if (isWebGpuDirect && vm.display?.mode) {
+    canvas.style.setProperty("--screen-aspect", String(vm.display.mode.width / vm.display.mode.height));
+  }
+  const gpu = (vm as WorkerKernel).gl?.gpu;
   if (gpu) gpu.batchScanout = true;
   const input = vm.evdev!;
   const host = canvas.parentElement!;
@@ -79,8 +90,9 @@ export function attachDesktop(
     canvas.style.setProperty("--screen-css-h", `${height / dpr}px`);
   };
   const draw = () => {
+    if (isWebGpuDirect) return;
     const mode = vm.display?.mode;
-    if (mode) {
+    if (mode && ctx) {
       const dpr = currentDpr();
       const changed = canvas.width !== mode.width || canvas.height !== mode.height;
       if (changed || dpr !== lastDpr) {
@@ -93,18 +105,19 @@ export function attachDesktop(
       }
       const gpuFrame = gpu?.drawFrame(ctx, changed);
       if (gpuFrame == null) {
-        if (changed || vm.frameSeq !== lastFrame) {
+        const wvm = vm as WorkerKernel;
+        if (changed || wvm.frameSeq !== lastFrame) {
           if (!pixels || changed) pixels = ctx.createImageData(mode.width, mode.height);
-          if (vm.frame(pixels.data)) {
+          if (wvm.frame(pixels.data)) {
             ctx.putImageData(pixels, 0, 0);
-            lastFrame = vm.frameSeq;
+            lastFrame = wvm.frameSeq;
           }
-        } else vm.requestFrame();
+        } else wvm.requestFrame();
       }
     }
     frameId = requestAnimationFrame(draw);
   };
-  draw();
+  if (!isWebGpuDirect) draw();
 
   let resizeTimer = 0;
   const scheduleResize = (delayMs = 200) => {
@@ -115,12 +128,16 @@ export function attachDesktop(
       const size = options.size ? options.size(host) : desktopSize(host);
       if (size.width === vm.display?.mode?.width && size.height === vm.display.mode.height) return;
       vm.updateDisplaySize(size);
+      if (isWebGpuDirect) {
+        canvas.style.setProperty("--screen-aspect", String(size.width / size.height));
+        return;
+      }
       // This guest has no udev daemon to tell Xorg about the KMS hotplug.
       if (options.resized) {
         await options.resized(signal).catch(() => {});
         return;
       }
-      await vm.exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
+      await (vm as WorkerKernel).exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
         user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
       }).catch(() => {});
     }, delayMs);
@@ -249,7 +266,7 @@ export function attachDesktop(
       if (!code) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.repeat) return;
+      if (event.repeat && !(isWebGpuDirect && type === "keydown")) return;
       if (type === "keydown") keys.add(code); else keys.delete(code);
       input.key(code, type === "keydown");
     }, { signal });

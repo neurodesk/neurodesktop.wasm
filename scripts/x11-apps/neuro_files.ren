@@ -1,0 +1,994 @@
+# Native Pure-Ren Linux/x86_64 X11 File Manager (`neuro-files`) for Neurodesktop Web.
+#
+# Adwaita/Linear-inspired modern dark charcoal workstation file browser:
+#   - Default 816x550 logical client (1632x1100 physical @ 2x DPR)
+#   - Real Inter (400/500/600) + JetBrains Mono + 17 Cairo anti-aliased vector icons
+#   - 48px Toolbar: Back/Forward history, Up, Refresh, Interactive Breadcrumb Bar
+#     (click empty space or Ctrl+L for editable monospace path), Open in Terminal
+#   - 176px Places Sidebar (Data, Home, CVMFS, Host, Root; longest-prefix highlight;
+#     collapses to 48px icon rail < 600px)
+#   - Clean #151517 Listing: Name/Kind/Size columns, two-tone olive folders, folded files,
+#     cyan symlink badges, middle-truncation preserving .nii.gz, inset 6px-radius pills
+#   - Quiet 172px bottom Preview Drawer (binary detection -> "Preview unavailable")
+#   - 28px Status Bar (item count + selection metadata, zero duplicate directory path)
+
+from @std/buf import ByteBuf
+from @std/os import args as proc_args
+from @std/str import concat as str_concat, from_ptr, int_to_str, slice as str_slice, starts_with as str_starts_with
+from @std/vec import Vec
+from files_fonts import (
+    FFONT_INTER11S_1_RAW_LEN, FFONT_INTER11S_2_RAW_LEN, FFONT_INTER12M_1_RAW_LEN,
+    FFONT_INTER12M_2_RAW_LEN, FFONT_INTER12R_1_RAW_LEN, FFONT_INTER12R_2_RAW_LEN,
+    FFONT_INTER13M_1_RAW_LEN, FFONT_INTER13M_2_RAW_LEN, FFONT_INTER13R_1_RAW_LEN,
+    FFONT_INTER13R_2_RAW_LEN, FFONT_MONO12_1_RAW_LEN, FFONT_MONO12_2_RAW_LEN,
+    FFONT_MONO13_1_RAW_LEN, FFONT_MONO13_2_RAW_LEN, FICON_BACK, FICON_CHEVRON, FICON_CLOSE,
+    FICON_CVMFS, FICON_DATA, FICON_EMPTY_FOLDER, FICON_FILE, FICON_FOLDER, FICON_FORWARD,
+    FICON_HOME, FICON_HOST, FICON_REFRESH, FICON_ROOT, FICON_SORT_UP, FICON_SYMLINK,
+    FICON_TERMINAL, FICON_UP, FICONS_1X_RAW_LEN, FICONS_2X_RAW_LEN, ffont_inter11s_1_b64,
+    ffont_inter11s_2_b64, ffont_inter12m_1_b64, ffont_inter12m_2_b64, ffont_inter12r_1_b64,
+    ffont_inter12r_2_b64, ffont_inter13m_1_b64, ffont_inter13m_2_b64, ffont_inter13r_1_b64,
+    ffont_inter13r_2_b64, ffont_mono12_1_b64, ffont_mono12_2_b64, ffont_mono13_1_b64,
+    ffont_mono13_2_b64, ficons_1x_b64, ficons_2x_b64
+)
+from x11_ui import (
+    SYS_CLOSE, SYS_EXECVE, SYS_EXIT, SYS_FORK, SYS_GETDENTS64, SYS_NEWFSTATAT, SYS_OPENAT,
+    SYS_POLL, SYS_READ, UiFont, UiIconSet, X11Event, X11Win, XEV_BTN_DOWN, XEV_CLOSE,
+    XEV_CONFIGURE, XEV_EXPOSE, XEV_FOCUS_IN, XEV_FOCUS_OUT, XEV_KEY_DOWN, XEV_MOTION, linux_sys,
+    ui_draw_icon, ui_draw_text, ui_draw_text_middle, ui_fill_rect_alpha, ui_fill_rrect,
+    ui_load_font, ui_load_font_and_cache, ui_load_icons, ui_load_icons_and_cache, ui_measure_logical, ui_stroke_rrect, ui_try_load_font, ui_try_load_icons, x11_close, x11_detect_scale,
+    x11_fill_rect, x11_key_to_pty, x11_open, x11_pop_event, x11_present_all, x11_present_rows,
+    x11_pump_rx, x11_resize_fb
+)
+
+# Layout constants (logical pixels, Astra §6.1)
+const DEFAULT_W = 816
+const DEFAULT_H = 550
+const TOOLBAR_H = 48
+const HDR_H = 32
+const ROW_H = 34
+const STATUS_H = 28
+
+# Palette tokens (Astra §2.1)
+const COL_TOOLBAR = 0x211f21
+const COL_SIDEBAR = 0x1b1a1c
+const COL_LIST_BG = 0x151517
+const COL_HDR_BG = 0x1a191b
+const COL_INPUT_BG = 0x171719
+const COL_TEXT_PRI = 0xf2f2f1
+const COL_TEXT_SEC = 0xc4c2c5
+const COL_TEXT_MUT = 0xa3a1a5
+const COL_TEXT_DIS = 0x77757b
+const COL_OLIVE = 0x94bc61
+const COL_OLIVE_TXT = 0xb9db92
+const COL_SEL_BG = 0x303b28
+const COL_SEL_HOV = 0x39482e
+const COL_SEL_INACT = 0x303033
+const COL_FILE_ICO = 0xacaeb5
+
+# Hover targets
+const HOV_NONE = 0
+const HOV_BACK = 1
+const HOV_FWD = 2
+const HOV_UP = 3
+const HOV_REFRESH = 4
+const HOV_TERM = 5
+const HOV_SIDEBAR = 6
+const HOV_ROW = 7
+const HOV_CRUMB = 8
+const HOV_PREV_CLOSE = 9
+
+struct DirEntry:
+    name: str
+    is_dir: bool
+    is_link: bool
+    size: word
+    kind: str
+
+struct FilesFonts:
+    r13: UiFont
+    m13: UiFont
+    r12: UiFont
+    m12: UiFont
+    s11: UiFont
+    mono13: UiFont
+    mono12: UiFont
+    icons: UiIconSet
+
+struct CrumbRect:
+    x0: word
+    x1: word
+    path: str
+
+struct FilesState:
+    cwd: str
+    entries: Vec          # Vec[DirEntry]
+    load_error: bool
+    selected: word
+    scroll: word
+    hov_kind: word
+    hov_idx: word
+    # Navigation history
+    history: Vec          # Vec[str]
+    hist_idx: word
+    # Editable path mode
+    edit_mode: bool
+    edit_buf: ByteBuf
+    # Breadcrumb hit rects (recomputed on render)
+    crumbs: Vec           # Vec[CrumbRect]
+    # Preview drawer
+    preview_open: bool
+    preview_name: str
+    preview_size: str
+    preview_binary: bool
+    preview_lines: Vec    # Vec[str]
+
+def _cstr(s: str) -> word:
+    p = @alloc(s.len + 1)
+    if s.len > 0:
+        @memcpy(p, s.ptr, s.len)
+    @store8(p + s.len, 0)
+    return p
+
+def _join_path(dir: str, name: str) -> str:
+    if dir == "/":
+        return str_concat("/", name)
+    return str_concat(str_concat(dir, "/"), name)
+
+def _parent_path(dir: str) -> str:
+    if dir.len <= 1:
+        return "/"
+    i = dir.len - 1
+    while i > 0 and (@load8(dir.ptr + i) & 255) == '/':
+        i -= 1
+    while i > 0 and (@load8(dir.ptr + i) & 255) != '/':
+        i -= 1
+    if i <= 0:
+        return "/"
+    return str_slice(dir, 0, i)
+
+def _ends_with_ci(s: str, suf: str) -> bool:
+    if s.len < suf.len:
+        return False
+    off = s.len - suf.len
+    i = 0
+    while i < suf.len:
+        a = @load8(s.ptr + off + i) & 255
+        b = @load8(suf.ptr + i) & 255
+        if a >= 65 and a <= 90: a += 32
+        if b >= 65 and b <= 90: b += 32
+        if a != b:
+            return False
+        i += 1
+    return True
+
+def _entry_kind(name: str, is_dir: bool, is_link: bool) -> str:
+    if is_dir:
+        return "Symlink" if is_link else "Folder"
+    if is_link:
+        return "Symlink"
+    if _ends_with_ci(name, ".nii.gz") or _ends_with_ci(name, ".nii"):
+        return "NIfTI Volume"
+    if _ends_with_ci(name, ".simg") or _ends_with_ci(name, ".sif"):
+        return "Container"
+    if _ends_with_ci(name, ".sh"):
+        return "Shell Script"
+    if _ends_with_ci(name, ".py"):
+        return "Python"
+    if _ends_with_ci(name, ".json") or _ends_with_ci(name, ".yaml") or _ends_with_ci(name, ".yml") or _ends_with_ci(name, ".toml"):
+        return "Config"
+    if _ends_with_ci(name, ".md") or _ends_with_ci(name, ".txt") or _ends_with_ci(name, ".csv") or _ends_with_ci(name, ".tsv") or _ends_with_ci(name, ".log"):
+        return "Text"
+    if _ends_with_ci(name, ".png") or _ends_with_ci(name, ".jpg") or _ends_with_ci(name, ".svg"):
+        return "Image"
+    if _ends_with_ci(name, ".gz") or _ends_with_ci(name, ".tar") or _ends_with_ci(name, ".zip"):
+        return "Archive"
+    return "File"
+
+def _format_size(sz: word) -> str:
+    if sz < 1024:
+        return str_concat(int_to_str(sz), " B")
+    if sz < 1048576:
+        k10 = (sz * 10) // 1024
+        return str_concat(str_concat(int_to_str(k10 // 10), str_concat(".", int_to_str(k10 % 10))), " KB")
+    if sz < 1073741824:
+        m10 = (sz * 10) // 1048576
+        return str_concat(str_concat(int_to_str(m10 // 10), str_concat(".", int_to_str(m10 % 10))), " MB")
+    g10 = (sz * 10) // 1073741824
+    return str_concat(str_concat(int_to_str(g10 // 10), str_concat(".", int_to_str(g10 % 10))), " GB")
+
+def _str_cmp_ci(a: str, b: str) -> word:
+    n = a.len if a.len < b.len else b.len
+    i = 0
+    while i < n:
+        ca = @load8(a.ptr + i) & 255
+        cb = @load8(b.ptr + i) & 255
+        if ca >= 65 and ca <= 90: ca += 32
+        if cb >= 65 and cb <= 90: cb += 32
+        if ca != cb:
+            return ca - cb
+        i += 1
+    return a.len - b.len
+
+def _load_dir(st: FilesState, path: str, push_hist: bool):
+    p = _cstr(path)
+    fd = linux_sys(SYS_OPENAT, -100, p, 0x10000, 0, 0, 0) # O_RDONLY | O_DIRECTORY
+    @free(p)
+    st.cwd = path
+    st.entries = Vec.new()
+    st.selected = -1
+    st.scroll = 0
+    st.preview_open = False
+    st.load_error = fd < 0
+
+    if push_hist:
+        # Truncate forward stack if we navigated back
+        if st.hist_idx + 1 < st.history.len:
+            st.history.len = st.hist_idx + 1
+        if st.history.len == 0 or st.history.get[str](st.history.len - 1) != path:
+            st.history.push(path as word)
+            st.hist_idx = st.history.len - 1
+
+    if fd < 0:
+        return
+
+    buf = @alloc(8192)
+    stat_buf = @alloc(144)
+    lstat_buf = @alloc(144)
+    while True:
+        n = linux_sys(SYS_GETDENTS64, fd, buf, 8192, 0, 0, 0)
+        if n <= 0:
+            break
+        off = 0
+        while off < n:
+            reclen = @load16(buf + off + 16) & 0xffff
+            dtype = @load8(buf + off + 18) & 255
+            if reclen == 0:
+                break
+            np = buf + off + 19
+            nl = 0
+            while nl < reclen - 19 and (@load8(np + nl) & 255) != 0:
+                nl += 1
+            name = from_ptr(np, nl)
+            if name != "." and name != "..":
+                is_link = dtype == 10
+                is_dir = dtype == 4
+                sz = 0
+                full = _join_path(path, name)
+                fp = _cstr(full)
+                # lstat first to detect symlinks accurately (AT_SYMLINK_NOFOLLOW = 0x100)
+                if linux_sys(SYS_NEWFSTATAT, -100, fp, lstat_buf, 0x100, 0, 0) == 0:
+                    lmode = @load32(lstat_buf + 24) & 0xf000
+                    if lmode == 0xa000:
+                        is_link = True
+                # stat target for directory/size
+                if linux_sys(SYS_NEWFSTATAT, -100, fp, stat_buf, 0, 0, 0) == 0:
+                    mode = @load32(stat_buf + 24) & 0xf000
+                    if mode == 0x4000:
+                        is_dir = True
+                    sz = @load64(stat_buf + 48)
+                @free(fp)
+                kstr = _entry_kind(name, is_dir, is_link)
+                st.entries.push(DirEntry(name, is_dir, is_link, sz, kstr) as word)
+            off += reclen
+    @release(lstat_buf, 144)
+    @release(stat_buf, 144)
+    @release(buf, 8192)
+    linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+
+    # Sort: directories first, then case-insensitive alphabetical
+    i = 1
+    while i < st.entries.len:
+        cur = st.entries.get[DirEntry](i)
+        j = i - 1
+        while j >= 0:
+            prev = st.entries.get[DirEntry](j)
+            swap = False
+            if cur.is_dir and not prev.is_dir:
+                swap = True
+            elif cur.is_dir == prev.is_dir and _str_cmp_ci(cur.name, prev.name) < 0:
+                swap = True
+            if not swap:
+                break
+            st.entries.set(j + 1, prev as word)
+            j -= 1
+        st.entries.set(j + 1, cur as word)
+        i += 1
+
+def _load_preview(st: FilesState, ent: DirEntry):
+    full = _join_path(st.cwd, ent.name)
+    st.preview_open = True
+    st.preview_name = ent.name
+    st.preview_size = _format_size(ent.size)
+    st.preview_binary = False
+    st.preview_lines = Vec.new()
+
+    p = _cstr(full)
+    fd = linux_sys(SYS_OPENAT, -100, p, 0, 0, 0, 0)
+    @free(p)
+    if fd < 0:
+        st.preview_binary = True
+        return
+    buf = @alloc(2048)
+    n = linux_sys(SYS_READ, fd, buf, 2048, 0, 0, 0)
+    linux_sys(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if n <= 0:
+        @release(buf, 2048)
+        return
+    # Detect binary files cleanly (NUL bytes or >12% non-text control bytes)
+    bad = 0
+    k = 0
+    check_n = n if n < 512 else 512
+    while k < check_n:
+        ch = @load8(buf + k) & 255
+        if ch == 0:
+            bad = 999
+            break
+        if ch < 32 and ch != 9 and ch != 10 and ch != 13:
+            bad += 1
+        k += 1
+    if bad * 8 > check_n:
+        st.preview_binary = True
+        @release(buf, 2048)
+        return
+
+    line = ByteBuf.with_cap(128)
+    i = 0
+    while i < n and st.preview_lines.len < 8:
+        ch = @load8(buf + i) & 255
+        if ch == 10:
+            st.preview_lines.push(line.to_str() as word)
+            line = ByteBuf.with_cap(128)
+        elif ch == 9:
+            line.push_str("    ")
+        elif ch >= 32 and line.len < 160:
+            line.push_byte(ch)
+        i += 1
+    if line.len > 0 and st.preview_lines.len < 8:
+        st.preview_lines.push(line.to_str() as word)
+    @release(buf, 2048)
+
+def _open_terminal_at(dir: str):
+    pid = linux_sys(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if pid != 0:
+        return
+    ep = _cstr("/run/ren-apps/neuro-term")
+    argv = @alloc(4 * 8)
+    @store64(argv + 0, ep)
+    @store64(argv + 8, _cstr("--dir"))
+    @store64(argv + 16, _cstr(dir))
+    @store64(argv + 24, 0)
+    envp = @alloc(6 * 8)
+    @store64(envp + 0, _cstr("DISPLAY=:0"))
+    @store64(envp + 8, _cstr("HOME=/home/user"))
+    @store64(envp + 16, _cstr("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"))
+    @store64(envp + 24, _cstr("TERM=xterm-256color"))
+    @store64(envp + 32, _cstr("NEURO_SCALE=2"))
+    @store64(envp + 40, 0)
+    linux_sys(SYS_EXECVE, ep, argv, envp, 0, 0, 0)
+    linux_sys(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+
+def _place_path(idx: word) -> str:
+    if idx == 0: return "/data"
+    if idx == 1: return "/home/user"
+    if idx == 2: return "/cvmfs/neurodesk.ardc.edu.au"
+    if idx == 3: return "/mnt/host"
+    return "/"
+
+def _place_label(idx: word) -> str:
+    if idx == 0: return "Data"
+    if idx == 1: return "Home"
+    if idx == 2: return "CVMFS"
+    if idx == 3: return "Host"
+    return "Root"
+
+def _place_icon(idx: word) -> word:
+    if idx == 0: return FICON_DATA
+    if idx == 1: return FICON_HOME
+    if idx == 2: return FICON_CVMFS
+    if idx == 3: return FICON_HOST
+    return FICON_ROOT
+
+def _active_place_idx(cwd: str) -> word:
+    # Longest matching path prefix
+    best = 4
+    best_len = 0
+    i = 0
+    while i < 5:
+        pp = _place_path(i)
+        if cwd == pp or (pp == "/" and str_starts_with(cwd, "/")) or (str_starts_with(cwd, pp) and cwd.len > pp.len and (@load8(cwd.ptr + pp.len) & 255) == '/'):
+            if pp.len > best_len:
+                best = i
+                best_len = pp.len
+        i += 1
+    return best
+
+# Shared layout metrics (used identically by renderer and hit-tester!)
+struct FilesLayout:
+    side_w: word
+    compact_side: bool
+    term_w: word
+    term_x: word
+    crumb_x: word
+    crumb_w: word
+    list_x: word
+    list_w: word
+    list_y: word
+    list_h: word
+    show_kind: bool
+    kind_x: word
+    size_r: word
+    prev_h: word
+    prev_y: word
+    vis_rows: word
+
+def _calc_layout(win: X11Win, st: FilesState) -> FilesLayout:
+    compact_side = win.w < 600
+    side_w = 48 if compact_side else 176
+    term_w = 34 if win.w < 680 else 160
+    term_x = win.w - 12 - term_w
+    crumb_x = 148
+    crumb_w = term_x - crumb_x - 10
+    if crumb_w < 80: crumb_w = 80
+    list_x = side_w
+    list_w = win.w - side_w
+    avail_h = win.h - TOOLBAR_H - HDR_H - STATUS_H
+    prev_h = 0
+    if st.preview_open:
+        prev_h = 172
+        cap = (avail_h * 40) // 100
+        if prev_h > cap: prev_h = cap
+        if prev_h < 84: prev_h = 84
+    list_y = TOOLBAR_H + HDR_H
+    list_h = avail_h - prev_h
+    if list_h < ROW_H: list_h = ROW_H
+    prev_y = list_y + list_h
+    show_kind = list_w >= 500
+    size_r = list_x + list_w - 20
+    kind_x = list_x + list_w - 224
+    vis_rows = list_h // ROW_H
+    if vis_rows < 1: vis_rows = 1
+    return FilesLayout(side_w, compact_side, term_w, term_x, crumb_x, crumb_w, list_x, list_w, list_y, list_h, show_kind, kind_x, size_r, prev_h, prev_y, vis_rows)
+
+def _clamp_scroll(st: FilesState, vis_rows: word):
+    max_sc = st.entries.len - vis_rows
+    if max_sc < 0: max_sc = 0
+    if st.scroll > max_sc: st.scroll = max_sc
+    if st.scroll < 0: st.scroll = 0
+
+def _ensure_selected_visible(st: FilesState, vis_rows: word):
+    if st.selected < 0:
+        return
+    if st.selected < st.scroll:
+        st.scroll = st.selected
+    elif st.selected >= st.scroll + vis_rows:
+        st.scroll = st.selected - vis_rows + 1
+    _clamp_scroll(st, vis_rows)
+
+def _render_files_band(win: X11Win, f: FilesFonts, st: FilesState, py0: word, py1: word):
+    lay = _calc_layout(win, st)
+    _clamp_scroll(st, lay.vis_rows)
+
+    # 1. Surfaces
+    x11_fill_rect(win, 0, 0, win.w, TOOLBAR_H, COL_TOOLBAR)
+    x11_fill_rect(win, 0, TOOLBAR_H, lay.side_w, win.h - TOOLBAR_H - STATUS_H, COL_SIDEBAR)
+    x11_fill_rect(win, lay.list_x, TOOLBAR_H, lay.list_w, HDR_H, COL_HDR_BG)
+    x11_fill_rect(win, lay.list_x, lay.list_y, lay.list_w, lay.list_h, COL_LIST_BG)
+    x11_fill_rect(win, 0, win.h - STATUS_H, win.w, STATUS_H, COL_SIDEBAR)
+
+    # Subtle 1px structural dividers (white 7%)
+    ui_fill_rect_alpha(win, 0, TOOLBAR_H - 1, win.w, 1, 0xffffff, 18)
+    ui_fill_rect_alpha(win, lay.side_w - 1, TOOLBAR_H, 1, win.h - TOOLBAR_H - STATUS_H, 0xffffff, 18)
+    ui_fill_rect_alpha(win, lay.list_x, TOOLBAR_H + HDR_H - 1, lay.list_w, 1, 0xffffff, 18)
+    ui_fill_rect_alpha(win, 0, win.h - STATUS_H, win.w, 1, 0xffffff, 18)
+
+    # 2. Toolbar controls (Back x=12, Forward x=44, Up x=76, Refresh x=108; 30x30 centered at y=9)
+    can_back = st.hist_idx > 0
+    can_fwd = st.hist_idx + 1 < st.history.len
+    can_up = st.cwd != "/"
+    bi = 0
+    while bi < 4:
+        bx = 12 + bi * 32
+        by = 9
+        enabled = can_back if bi == 0 else (can_fwd if bi == 1 else (can_up if bi == 2 else True))
+        hk = HOV_BACK + bi
+        hovered = enabled and st.hov_kind == hk
+        if hovered:
+            ui_fill_rrect(win, bx, by, 30, 30, 7, 0xffffff, 18)
+        ico = FICON_BACK if bi == 0 else (FICON_FORWARD if bi == 1 else (FICON_UP if bi == 2 else FICON_REFRESH))
+        icol = COL_TEXT_PRI if hovered else (COL_TEXT_SEC if enabled else COL_TEXT_DIS)
+        ui_draw_icon(win, f.icons, ico, bx + 7, by + 7, icol, 255)
+        bi += 1
+
+    # 3. Interactive Breadcrumb Bar OR Editable Monospace Path (x=148, y=8, h=32)
+    ui_fill_rrect(win, lay.crumb_x, 8, lay.crumb_w, 32, 8, COL_INPUT_BG, 255)
+    b_col = COL_OLIVE if st.edit_mode else 0xffffff
+    b_alp = 140 if st.edit_mode else 26
+    ui_stroke_rrect(win, lay.crumb_x, 8, lay.crumb_w, 32, 8, b_col, b_alp)
+
+    st.crumbs = Vec.new()
+    if st.edit_mode:
+        etxt = st.edit_buf.to_str()
+        tw = ui_draw_text(win, f.mono13, lay.crumb_x + 11, 29, etxt, lay.crumb_w - 24, COL_TEXT_PRI, 255, False)
+        x11_fill_rect(win, lay.crumb_x + 12 + tw, 15, 2, 18, COL_OLIVE)
+    else:
+        # Root icon button
+        cx = lay.crumb_x + 8
+        rx0 = cx
+        if st.hov_kind == HOV_CRUMB and st.hov_idx == 0:
+            ui_fill_rrect(win, cx, 11, 26, 26, 6, 0xffffff, 16)
+        ui_draw_icon(win, f.icons, FICON_ROOT, cx + 5, 16, COL_TEXT_PRI if st.cwd == "/" else COL_TEXT_MUT, 255)
+        st.crumbs.push(CrumbRect(rx0, cx + 26, "/") as word)
+        cx += 28
+
+        # Split cwd into path segments
+        segs = Vec.new()
+        seg_paths = Vec.new()
+        pos = 1
+        while pos < st.cwd.len:
+            end = pos
+            while end < st.cwd.len and (@load8(st.cwd.ptr + end) & 255) != '/':
+                end += 1
+            if end > pos:
+                segs.push(str_slice(st.cwd, pos, end) as word)
+                seg_paths.push(str_slice(st.cwd, 0, end) as word)
+            pos = end + 1
+
+        max_cx = lay.crumb_x + lay.crumb_w - 10
+        si = 0
+        while si < segs.len:
+            seg = segs.get[str](si)
+            sp = seg_paths.get[str](si)
+            is_last = si == segs.len - 1
+            if cx + 16 < max_cx:
+                ui_draw_icon(win, f.icons, FICON_CHEVRON, cx, 18, COL_TEXT_MUT, 200)
+                cx += 15
+            avail = max_cx - cx
+            if avail < 20:
+                break
+            tw = ui_measure_logical(win, f.m13, seg)
+            pw = tw + 12
+            if pw > avail: pw = avail
+            cidx = st.crumbs.len
+            if st.hov_kind == HOV_CRUMB and st.hov_idx == cidx:
+                ui_fill_rrect(win, cx, 11, pw, 26, 6, 0xffffff, 16)
+            tcol = COL_TEXT_PRI if is_last else COL_TEXT_SEC
+            ui_draw_text(win, f.m13, cx + 6, 29, seg, pw - 12, tcol, 255, True)
+            st.crumbs.push(CrumbRect(cx, cx + pw, sp) as word)
+            cx += pw + 2
+            si += 1
+
+    # 4. Open in Terminal button (subtle olive 10% fill, 16% olive border, collapses to icon < 680px)
+    term_hov = st.hov_kind == HOV_TERM
+    ui_fill_rrect(win, lay.term_x, 8, lay.term_w, 32, 7, COL_OLIVE, 44 if term_hov else 26)
+    ui_stroke_rrect(win, lay.term_x, 8, lay.term_w, 32, 7, COL_OLIVE, 72 if term_hov else 42)
+    if lay.term_w <= 40:
+        ui_draw_icon(win, f.icons, FICON_TERMINAL, lay.term_x + 9, 16, COL_OLIVE_TXT, 255)
+    else:
+        ui_draw_icon(win, f.icons, FICON_TERMINAL, lay.term_x + 12, 16, COL_OLIVE, 255)
+        ui_draw_text(win, f.m13, lay.term_x + 35, 29, "Open in Terminal", lay.term_w - 40, COL_OLIVE_TXT, 255, True)
+
+    # 5. Places Sidebar (longest-prefix match, NO green vertical bar!)
+    if not lay.compact_side:
+        ui_draw_text(win, f.s11, 18, TOOLBAR_H + 26, "PLACES", lay.side_w - 24, COL_TEXT_MUT, 255, False)
+    act_p = _active_place_idx(st.cwd)
+    pi = 0
+    while pi < 5:
+        py = TOOLBAR_H + 42 + pi * 35
+        is_act = pi == act_p
+        is_hov = st.hov_kind == HOV_SIDEBAR and st.hov_idx == pi
+        if is_act:
+            ui_fill_rrect(win, 8, py, lay.side_w - 16, 32, 7, COL_SEL_HOV if is_hov else COL_SEL_BG, 255)
+        elif is_hov:
+            ui_fill_rrect(win, 8, py, lay.side_w - 16, 32, 7, 0xffffff, 13)
+        ico_x = 16 if lay.compact_side else 19
+        ico_col = COL_OLIVE if is_act else (COL_TEXT_SEC if is_hov else COL_TEXT_MUT)
+        ui_draw_icon(win, f.icons, _place_icon(pi), ico_x, py + 8, ico_col, 255)
+        if not lay.compact_side:
+            lbl_col = COL_OLIVE_TXT if is_act else (COL_TEXT_PRI if is_hov else COL_TEXT_SEC)
+            ui_draw_text(win, f.m13, 44, py + 21, _place_label(pi), lay.side_w - 54, lbl_col, 255, True)
+        pi += 1
+
+    # 6. Listing Header (Name ^, Kind, right-aligned Size)
+    hy = TOOLBAR_H + 21
+    ui_draw_text(win, f.m12, lay.list_x + 16, hy, "Name", 100, COL_TEXT_MUT, 255, False)
+    ui_draw_icon(win, f.icons, FICON_SORT_UP, lay.list_x + 56, TOOLBAR_H + 11, COL_TEXT_MUT, 210)
+    if lay.show_kind:
+        ui_draw_text(win, f.m12, lay.kind_x, hy, "Kind", 100, COL_TEXT_MUT, 255, False)
+    sw_hdr = ui_measure_logical(win, f.m12, "Size")
+    ui_draw_text(win, f.m12, lay.size_r - sw_hdr, hy, "Size", 80, COL_TEXT_MUT, 255, False)
+
+    # 7. Listing Rows OR Empty/Error State
+    if st.entries.len == 0:
+        cx_m = lay.list_x + lay.list_w // 2
+        cy_m = lay.list_y + lay.list_h // 2 - 14
+        ui_draw_icon(win, f.icons, FICON_EMPTY_FOLDER, cx_m - 14, cy_m - 14, COL_TEXT_MUT, 180)
+        msg = "Cannot open this folder" if st.load_error else "This folder is empty"
+        mw = ui_measure_logical(win, f.r13, msg)
+        ui_draw_text(win, f.r13, cx_m - mw // 2, cy_m + 30, msg, lay.list_w - 40, COL_TEXT_MUT, 255, False)
+    else:
+        name_max = (lay.kind_x - (lay.list_x + 42) - 16) if lay.show_kind else (lay.size_r - (lay.list_x + 42) - 86)
+        if name_max < 80: name_max = 80
+        ri = 0
+        while ri < lay.vis_rows and (st.scroll + ri) < st.entries.len:
+            idx = st.scroll + ri
+            ent = st.entries.get[DirEntry](idx)
+            ry = lay.list_y + ri * ROW_H
+            is_sel = idx == st.selected
+            is_hov = st.hov_kind == HOV_ROW and st.hov_idx == idx
+            if is_sel:
+                bg = (COL_SEL_HOV if is_hov else COL_SEL_BG) if win.focused else COL_SEL_INACT
+                ui_fill_rrect(win, lay.list_x + 6, ry + 1, lay.list_w - 12, ROW_H - 2, 6, bg, 255)
+            elif is_hov:
+                ui_fill_rrect(win, lay.list_x + 6, ry + 1, lay.list_w - 12, ROW_H - 2, 6, 0xffffff, 12)
+            # Icon (two-tone olive folder OR folded file + optional cyan symlink arrow)
+            if ent.is_dir:
+                ui_draw_icon(win, f.icons, FICON_FOLDER, lay.list_x + 16, ry + 8, 0xffffff, 255)
+            else:
+                ui_draw_icon(win, f.icons, FICON_FILE, lay.list_x + 16, ry + 8, COL_FILE_ICO, 255)
+            if ent.is_link:
+                ui_draw_icon(win, f.icons, FICON_SYMLINK, lay.list_x + 16, ry + 8, 0xffffff, 255)
+            # Filename (middle-truncated preserving .nii.gz)
+            nf = f.m13 if ent.is_dir else f.r13
+            ui_draw_text_middle(win, nf, lay.list_x + 42, ry + 22, ent.name, name_max, COL_TEXT_PRI, 255)
+            # Kind metadata
+            if lay.show_kind:
+                ui_draw_text(win, f.r12, lay.kind_x, ry + 21, ent.kind, 112, COL_TEXT_MUT, 255, True)
+            # Right-aligned Size (em dash for directories)
+            sz_s = "\xe2\x80\x94" if ent.is_dir else _format_size(ent.size)
+            sz_w = ui_measure_logical(win, f.r12, sz_s)
+            ui_draw_text(win, f.r12, lay.size_r - sz_w, ry + 21, sz_s, 100, COL_TEXT_MUT, 255, False)
+            ri += 1
+
+        # Sleek overlay scrollbar when entries overflow
+        if st.entries.len > lay.vis_rows:
+            th = (lay.vis_rows * (lay.list_h - 12)) // st.entries.len
+            if th < 28: th = 28
+            max_sc = st.entries.len - lay.vis_rows
+            ty = lay.list_y + 6 + (st.scroll * (lay.list_h - 12 - th)) // max_sc
+            ui_fill_rrect(win, win.w - 9, ty, 4, th, 2, 0xffffff, 52)
+
+    # 8. Quiet Bottom Preview Drawer (§6.5)
+    if st.preview_open and lay.prev_h > 0:
+        x11_fill_rect(win, lay.list_x, lay.prev_y, lay.list_w, lay.prev_h, COL_SIDEBAR)
+        ui_fill_rect_alpha(win, lay.list_x, lay.prev_y, lay.list_w, 1, 0xffffff, 26)
+        # 36px drawer header
+        ui_draw_icon(win, f.icons, FICON_FILE, lay.list_x + 16, lay.prev_y + 9, COL_FILE_ICO, 255)
+        ui_draw_text_middle(win, f.m13, lay.list_x + 40, lay.prev_y + 23, st.preview_name, lay.list_w - 140, COL_TEXT_PRI, 255)
+        ps_w = ui_measure_logical(win, f.r12, st.preview_size)
+        ui_draw_text(win, f.r12, win.w - 44 - ps_w, lay.prev_y + 22, st.preview_size, 90, COL_TEXT_MUT, 255, False)
+        # Close icon button
+        cx_btn = win.w - 34
+        cy_btn = lay.prev_y + 6
+        if st.hov_kind == HOV_PREV_CLOSE:
+            ui_fill_rrect(win, cx_btn, cy_btn, 24, 24, 6, 0xffffff, 18)
+        ui_draw_icon(win, f.icons, FICON_CLOSE, cx_btn + 5, cy_btn + 5, COL_TEXT_PRI if st.hov_kind == HOV_PREV_CLOSE else COL_TEXT_MUT, 255)
+        ui_fill_rect_alpha(win, lay.list_x, lay.prev_y + 36, lay.list_w, 1, 0xffffff, 14)
+
+        if st.preview_binary:
+            msg = "Preview unavailable"
+            mw = ui_measure_logical(win, f.r13, msg)
+            my = lay.prev_y + 36 + (lay.prev_h - 36) // 2 + 5
+            ui_draw_text(win, f.r13, lay.list_x + (lay.list_w - mw) // 2, my, msg, lay.list_w - 32, COL_TEXT_MUT, 255, False)
+        else:
+            li = 0
+            py_txt = lay.prev_y + 56
+            while li < st.preview_lines.len and py_txt < lay.prev_y + lay.prev_h - 8:
+                ui_draw_text(win, f.mono12, lay.list_x + 16, py_txt, st.preview_lines.get[str](li), lay.list_w - 32, COL_TEXT_SEC, 255, True)
+                py_txt += 18
+                li += 1
+
+    # 9. Clean Status Bar (item count left, selection metadata right — NO duplicate path!)
+    cnt = st.entries.len
+    cnt_str = str_concat(int_to_str(cnt), " item" if cnt == 1 else " items")
+    sy = win.h - 9
+    ui_draw_text(win, f.r12, 14, sy, cnt_str, 180, COL_TEXT_MUT, 255, False)
+    if st.selected >= 0 and st.selected < st.entries.len:
+        se = st.entries.get[DirEntry](st.selected)
+        meta = se.kind if se.is_dir else str_concat(str_concat(se.kind, "  \xc2\xb7  "), _format_size(se.size))
+        mw = ui_measure_logical(win, f.r12, meta)
+        ui_draw_text(win, f.r12, win.w - 14 - mw, sy, meta, 280, COL_TEXT_MUT, 255, True)
+
+    if py0 >= 0 and py1 > py0 and (py0 > 0 or py1 < win.h):
+        x11_present_rows(win, py0, py1 - py0)
+    else:
+        x11_present_all(win)
+
+def _render_files(win: X11Win, f: FilesFonts, st: FilesState):
+    _render_files_band(win, f, st, 0, win.h)
+
+def _hov_band_y0(lay: FilesLayout, st: FilesState, hk: word, hi: word) -> word:
+    if hk == HOV_NONE:
+        return -1
+    if hk <= HOV_CRUMB:
+        return 0
+    if hk == HOV_SIDEBAR and hi >= 0:
+        return TOOLBAR_H + 40 + hi * 35
+    if hk == HOV_ROW and hi >= st.scroll:
+        return lay.list_y + (hi - st.scroll) * ROW_H
+    if hk == HOV_PREV_CLOSE:
+        return lay.prev_y
+    return 0
+
+def _hov_band_y1(win: X11Win, lay: FilesLayout, st: FilesState, hk: word, hi: word) -> word:
+    if hk == HOV_NONE:
+        return -1
+    if hk <= HOV_CRUMB:
+        return TOOLBAR_H
+    if hk == HOV_SIDEBAR and hi >= 0:
+        return TOOLBAR_H + 40 + hi * 35 + 36
+    if hk == HOV_ROW and hi >= st.scroll:
+        return lay.list_y + (hi - st.scroll + 1) * ROW_H + 2
+    if hk == HOV_PREV_CLOSE:
+        return lay.prev_y + 38
+    return win.h
+
+def _hit_test(win: X11Win, st: FilesState, x: word, y: word, out_idx: word) -> word:
+    lay = _calc_layout(win, st)
+    @store64(out_idx, -1)
+    if y < TOOLBAR_H:
+        if y >= 9 and y < 39:
+            bi = 0
+            while bi < 4:
+                bx = 12 + bi * 32
+                if x >= bx and x < bx + 30:
+                    return HOV_BACK + bi
+                bi += 1
+        if x >= lay.term_x and x < lay.term_x + lay.term_w and y >= 8 and y < 40:
+            return HOV_TERM
+        if not st.edit_mode and x >= lay.crumb_x and x < lay.crumb_x + lay.crumb_w and y >= 8 and y < 40:
+            ci = 0
+            while ci < st.crumbs.len:
+                cr = st.crumbs.get[CrumbRect](ci)
+                if x >= cr.x0 and x < cr.x1:
+                    @store64(out_idx, ci)
+                    return HOV_CRUMB
+                ci += 1
+        return HOV_NONE
+
+    if y >= win.h - STATUS_H:
+        return HOV_NONE
+
+    if x < lay.side_w:
+        pi = 0
+        while pi < 5:
+            py = TOOLBAR_H + 42 + pi * 35
+            if y >= py and y < py + 32:
+                @store64(out_idx, pi)
+                return HOV_SIDEBAR
+            pi += 1
+        return HOV_NONE
+
+    if st.preview_open and y >= lay.prev_y:
+        if x >= win.w - 38 and x < win.w - 6 and y >= lay.prev_y + 4 and y < lay.prev_y + 34:
+            return HOV_PREV_CLOSE
+        return HOV_NONE
+
+    if y >= lay.list_y and y < lay.list_y + lay.list_h:
+        ri = (y - lay.list_y) // ROW_H
+        idx = st.scroll + ri
+        if idx >= 0 and idx < st.entries.len:
+            @store64(out_idx, idx)
+            return HOV_ROW
+    return HOV_NONE
+
+def _enter_edit_mode(st: FilesState):
+    st.edit_mode = True
+    st.edit_buf.len = 0
+    st.edit_buf.push_str(st.cwd)
+
+def main() -> word:
+    argv = proc_args()
+    init_dir = "/data"
+    if argv.len >= 2:
+        init_dir = argv[1]
+
+    # Decode fonts & icons BEFORE opening/mapping the X11 window (cached in /tmp RAM-VFS for <1ms reopen!)
+    sc2 = x11_detect_scale() >= 2
+    r13_cp = "/tmp/.fc-fr13_2" if sc2 else "/tmp/.fc-fr13_1"
+    r13_len = FFONT_INTER13R_2_RAW_LEN if sc2 else FFONT_INTER13R_1_RAW_LEN
+    r13 = ui_try_load_font(r13_cp, r13_len)
+    if (r13 as word) == 0:
+        r13 = ui_load_font_and_cache(r13_cp, ffont_inter13r_2_b64() if sc2 else ffont_inter13r_1_b64(), r13_len)
+    m13_cp = "/tmp/.fc-fm13_2" if sc2 else "/tmp/.fc-fm13_1"
+    m13_len = FFONT_INTER13M_2_RAW_LEN if sc2 else FFONT_INTER13M_1_RAW_LEN
+    m13 = ui_try_load_font(m13_cp, m13_len)
+    if (m13 as word) == 0:
+        m13 = ui_load_font_and_cache(m13_cp, ffont_inter13m_2_b64() if sc2 else ffont_inter13m_1_b64(), m13_len)
+    r12_cp = "/tmp/.fc-fr12_2" if sc2 else "/tmp/.fc-fr12_1"
+    r12_len = FFONT_INTER12R_2_RAW_LEN if sc2 else FFONT_INTER12R_1_RAW_LEN
+    r12 = ui_try_load_font(r12_cp, r12_len)
+    if (r12 as word) == 0:
+        r12 = ui_load_font_and_cache(r12_cp, ffont_inter12r_2_b64() if sc2 else ffont_inter12r_1_b64(), r12_len)
+    s11_cp = "/tmp/.fc-fs11_2" if sc2 else "/tmp/.fc-fs11_1"
+    s11_len = FFONT_INTER11S_2_RAW_LEN if sc2 else FFONT_INTER11S_1_RAW_LEN
+    s11 = ui_try_load_font(s11_cp, s11_len)
+    if (s11 as word) == 0:
+        s11 = ui_load_font_and_cache(s11_cp, ffont_inter11s_2_b64() if sc2 else ffont_inter11s_1_b64(), s11_len)
+    mo_cp = "/tmp/.fc-fmo12_2" if sc2 else "/tmp/.fc-fmo12_1"
+    mo_len = FFONT_MONO12_2_RAW_LEN if sc2 else FFONT_MONO12_1_RAW_LEN
+    mono12 = ui_try_load_font(mo_cp, mo_len)
+    if (mono12 as word) == 0:
+        mono12 = ui_load_font_and_cache(mo_cp, ffont_mono12_2_b64() if sc2 else ffont_mono12_1_b64(), mo_len)
+    ic_cp = "/tmp/.fc-fico2" if sc2 else "/tmp/.fc-fico1"
+    ic_len = FICONS_2X_RAW_LEN if sc2 else FICONS_1X_RAW_LEN
+    icons = ui_try_load_icons(ic_cp, ic_len)
+    if (icons as word) == 0:
+        icons = ui_load_icons_and_cache(ic_cp, ficons_2x_b64() if sc2 else ficons_1x_b64(), ic_len)
+    fonts = FilesFonts(r13, m13, r12, r12, s11, mono12, mono12, icons)
+
+    win = x11_open("Files", DEFAULT_W, DEFAULT_H, 0, 0)
+    if (win as word) == 0:
+        return 1
+
+    st = FilesState(
+        init_dir, Vec.new(), False, -1, 0, HOV_NONE, -1,
+        Vec.new(), -1, False, ByteBuf.with_cap(256), Vec.new(),
+        False, "", "", False, Vec.new()
+    )
+    _load_dir(st, init_dir, True)
+    _render_files(win, fonts, st)
+
+    ev = X11Event(0, 0, 0, 0, 0, 0, 0)
+    pfds = @alloc(8)
+    idx_box = @alloc(8)
+    kbuf = @alloc(16)
+    running = True
+
+    while running and not win.closed:
+        @store32(pfds + 0, win.fd & 0xffffffff); @store16(pfds + 4, 1); @store16(pfds + 6, 0)
+        linux_sys(SYS_POLL, pfds, 1, 50, 0, 0, 0)
+        dirty = False
+        full_dirty = False
+        dirty_y0 = 100000
+        dirty_y1 = 0
+        x11_pump_rx(win)
+        while x11_pop_event(win, ev):
+            if ev.kind == XEV_CLOSE:
+                running = False
+                break
+            elif ev.kind == XEV_EXPOSE or ev.kind == XEV_FOCUS_IN or ev.kind == XEV_FOCUS_OUT:
+                dirty = True
+                full_dirty = True
+            elif ev.kind == XEV_CONFIGURE:
+                if ev.w >= 320 and ev.h >= 240 and (ev.w != win.w or ev.h != win.h):
+                    x11_resize_fb(win, ev.w, ev.h)
+                    dirty = True
+                    full_dirty = True
+            elif ev.kind == XEV_MOTION:
+                hk = _hit_test(win, st, ev.x, ev.y, idx_box)
+                hi = @load64(idx_box)
+                if hk != st.hov_kind or hi != st.hov_idx:
+                    lay_m = _calc_layout(win, st)
+                    oy0 = _hov_band_y0(lay_m, st, st.hov_kind, st.hov_idx)
+                    oy1 = _hov_band_y1(win, lay_m, st, st.hov_kind, st.hov_idx)
+                    ny0 = _hov_band_y0(lay_m, st, hk, hi)
+                    ny1 = _hov_band_y1(win, lay_m, st, hk, hi)
+                    if oy0 >= 0 and oy0 < dirty_y0: dirty_y0 = oy0
+                    if oy1 > dirty_y1: dirty_y1 = oy1
+                    if ny0 >= 0 and ny0 < dirty_y0: dirty_y0 = ny0
+                    if ny1 > dirty_y1: dirty_y1 = ny1
+                    st.hov_kind = hk
+                    st.hov_idx = hi
+                    dirty = True
+            elif ev.kind == XEV_BTN_DOWN:
+                full_dirty = True
+                lay = _calc_layout(win, st)
+                if ev.detail == 4:
+                    if st.scroll > 0:
+                        st.scroll -= 3
+                        if st.scroll < 0: st.scroll = 0
+                        dirty = True
+                elif ev.detail == 5:
+                    st.scroll += 3
+                    _clamp_scroll(st, lay.vis_rows)
+                    dirty = True
+                elif ev.detail == 1:
+                    hk = _hit_test(win, st, ev.x, ev.y, idx_box)
+                    hi = @load64(idx_box)
+                    if st.edit_mode and (ev.y >= TOOLBAR_H or ev.x < lay.crumb_x or ev.x >= lay.crumb_x + lay.crumb_w):
+                        st.edit_mode = False
+                        dirty = True
+                    if hk == HOV_BACK and st.hist_idx > 0:
+                        st.hist_idx -= 1
+                        _load_dir(st, st.history.get[str](st.hist_idx), False)
+                        dirty = True
+                    elif hk == HOV_FWD and st.hist_idx + 1 < st.history.len:
+                        st.hist_idx += 1
+                        _load_dir(st, st.history.get[str](st.hist_idx), False)
+                        dirty = True
+                    elif hk == HOV_UP and st.cwd != "/":
+                        _load_dir(st, _parent_path(st.cwd), True)
+                        dirty = True
+                    elif hk == HOV_REFRESH:
+                        _load_dir(st, st.cwd, False)
+                        dirty = True
+                    elif hk == HOV_TERM:
+                        _open_terminal_at(st.cwd)
+                    elif hk == HOV_CRUMB and hi >= 0 and hi < st.crumbs.len:
+                        _load_dir(st, st.crumbs.get[CrumbRect](hi).path, True)
+                        dirty = True
+                    elif ev.y >= 8 and ev.y < 40 and ev.x >= lay.crumb_x and ev.x < lay.crumb_x + lay.crumb_w:
+                        _enter_edit_mode(st)
+                        dirty = True
+                    elif hk == HOV_SIDEBAR and hi >= 0 and hi < 5:
+                        _load_dir(st, _place_path(hi), True)
+                        dirty = True
+                    elif hk == HOV_PREV_CLOSE:
+                        st.preview_open = False
+                        dirty = True
+                    elif hk == HOV_ROW and hi >= 0 and hi < st.entries.len:
+                        ent = st.entries.get[DirEntry](hi)
+                        if ent.is_dir:
+                            _load_dir(st, _join_path(st.cwd, ent.name), True)
+                        else:
+                            st.selected = hi
+                            _load_preview(st, ent)
+                            nlay = _calc_layout(win, st)
+                            _ensure_selected_visible(st, nlay.vis_rows)
+                        dirty = True
+            elif ev.kind == XEV_KEY_DOWN:
+                full_dirty = True
+                # Ctrl+L -> editable path bar
+                if (ev.state & 4) != 0 and ev.detail == 46:
+                    _enter_edit_mode(st)
+                    dirty = True
+                elif st.edit_mode:
+                    if ev.detail == 9: # Esc
+                        st.edit_mode = False
+                        dirty = True
+                    elif ev.detail == 36 or ev.detail == 104: # Enter
+                        target = st.edit_buf.to_str()
+                        st.edit_mode = False
+                        if target.len > 0:
+                            _load_dir(st, target, True)
+                        dirty = True
+                    elif ev.detail == 22: # Backspace
+                        if st.edit_buf.len > 0:
+                            st.edit_buf.len = st.edit_buf.len - 1
+                            dirty = True
+                    else:
+                        kn = x11_key_to_pty(ev.detail, ev.state, kbuf)
+                        if kn == 1:
+                            ch = @load8(kbuf) & 255
+                            if ch >= 32 and ch < 127 and st.edit_buf.len < 240:
+                                st.edit_buf.push_byte(ch)
+                                dirty = True
+                else:
+                    lay = _calc_layout(win, st)
+                    if ev.detail == 9 and st.preview_open: # Esc closes preview
+                        st.preview_open = False
+                        dirty = True
+                    elif ev.detail == 111: # Up
+                        if st.selected > 0:
+                            st.selected -= 1
+                        elif st.entries.len > 0:
+                            st.selected = 0
+                        _ensure_selected_visible(st, lay.vis_rows)
+                        dirty = True
+                    elif ev.detail == 116: # Down
+                        if st.selected + 1 < st.entries.len:
+                            st.selected += 1
+                        elif st.entries.len > 0:
+                            st.selected = 0
+                        _ensure_selected_visible(st, lay.vis_rows)
+                        dirty = True
+                    elif ev.detail == 36 and st.selected >= 0 and st.selected < st.entries.len: # Enter
+                        ent = st.entries.get[DirEntry](st.selected)
+                        if ent.is_dir:
+                            _load_dir(st, _join_path(st.cwd, ent.name), True)
+                        else:
+                            _load_preview(st, ent)
+                            nlay = _calc_layout(win, st)
+                            _ensure_selected_visible(st, nlay.vis_rows)
+                        dirty = True
+                    elif ev.detail == 22 and st.cwd != "/": # Backspace -> Up
+                        _load_dir(st, _parent_path(st.cwd), True)
+                        dirty = True
+        if dirty:
+            if full_dirty or dirty_y1 <= dirty_y0:
+                _render_files(win, fonts, st)
+            else:
+                _render_files_band(win, fonts, st, dirty_y0, dirty_y1)
+
+    x11_close(win)
+    return 0

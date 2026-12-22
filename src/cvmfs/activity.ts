@@ -34,6 +34,44 @@ export class CvmfsActivity {
     return bytes * 1000 / WINDOW_MS;
   }
 
+  private readonly external = new Map<number, { req: { path: string }; size: number }>();
+
+  beginExternal(id: number, path: string): void {
+    const req = { path };
+    this.active.add(req);
+    this.external.set(id, { req, size: 0 });
+    this.requests++;
+    const started = Math.floor(this.now() / BUCKET_MS);
+    this.requestRate();
+    this.starts.set(started, (this.starts.get(started) ?? 0) + 1);
+    this.changed();
+  }
+
+  receiveExternal(id: number, count: number): void {
+    const entry = this.external.get(id);
+    if (!entry || count <= 0) return;
+    entry.size += count;
+    const bucket = Math.floor(this.now() / BUCKET_MS);
+    if (!this.buckets.has(bucket)) this.rate();
+    this.buckets.set(bucket, (this.buckets.get(bucket) ?? 0) + count);
+    this.changed();
+  }
+
+  endExternal(id: number, path: string, totalBytes: number): void {
+    const entry = this.external.get(id);
+    if (entry) {
+      this.active.delete(entry.req);
+      this.external.delete(id);
+      const sz = totalBytes > 0 ? totalBytes : entry.size;
+      const total = (this.history.get(path) ?? 0) + sz;
+      this.history.delete(path);
+      this.history.set(path, total);
+      if (this.history.size > 100) this.history.delete(this.history.keys().next().value!);
+      this.historyVersion++;
+      this.changed();
+    }
+  }
+
   async track<T>(path: string, download: Download<T>): Promise<T> {
     const request = { path };
     this.active.add(request);
