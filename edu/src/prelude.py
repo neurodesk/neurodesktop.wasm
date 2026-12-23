@@ -148,6 +148,9 @@ async def _load(*names):
         print(_nd("module", "load", name), end="")
         if name not in _loaded:
             _loaded.append(name)
+        tool = name.split("/", 1)[0].split("_", 1)[0].lower()
+        if tool == "fsl":
+            _os.environ.setdefault("FSLOUTPUTTYPE", "NIFTI_GZ")
 
 
 async def _unload(*names):
