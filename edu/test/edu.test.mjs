@@ -216,6 +216,12 @@ test("session.ts guards kernel/hostBuild races and kernel.ts fails explicitly on
   assert.match(kernelPy, /def enable_gui\(self, gui=None\):/);
   assert.match(kernelPy, /def enable_matplotlib\(self, gui=None\):/);
   assert.match(kernelPy, /def ask_exit\(self\):/);
+
+  const modulesSrc = readFileSync(join(eduDir, "src", "modules.ts"), "utf8");
+  assert.match(modulesSrc, /mount --bind "\$host\/tmp" "\$dest\/tmp"/);
+
+  const preludePy = readFileSync(join(eduDir, "src", "prelude.py"), "utf8");
+  assert.match(preludePy, /FSLOUTPUTTYPE.*NIFTI_GZ/);
 });
 
 test("built edu/dist bundles local WASM, license notices, [hidden] CSS, and SW placeholder", () => {

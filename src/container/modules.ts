@@ -398,7 +398,10 @@ export class ModuleSystem {
       if [ -n "$target" ]; then
         dest="$caller$target"
         mkdir -p "$dest"
-        grep -qs " $dest " /proc/mounts || mount --rbind "$target" "$dest"
+        if ! grep -qs " $dest " /proc/mounts; then
+          mount --rbind "$target" "$dest"
+          mount --bind "$caller/tmp" "$dest/tmp"
+        fi
       fi
     `, [callerRoot, targetRoot]);
     if (result.exitCode !== 0) {

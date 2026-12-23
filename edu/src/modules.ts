@@ -41,7 +41,11 @@ export class Modules {
       host=$1 src=$2 build=$3 script=$4; shift 4
       dest="$host/run/nd/containers/$build"
       mkdir -p "$dest" "$host/run/nd/tools"
-      grep -qs " $dest " /proc/mounts || mount --rbind "$src" "$dest"
+      if ! grep -qs " $dest " /proc/mounts; then
+        mount --rbind "$src" "$dest"
+        # Share the notebook host's /tmp with loaded tools so tempfile/Nipype nodes work across containers.
+        mount --bind "$host/tmp" "$dest/tmp"
+      fi
       printf '%s' "$script" > "$dest.run"
       chmod 755 "$dest.run"
       printf '%s\\n' "$@" > "$dest.commands"
