@@ -30,6 +30,40 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 # Keep IPython's profile and Matplotlib's font cache out of the /data workspace.
 os.environ.setdefault("IPYTHONDIR", "/tmp/.ipython")
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/.matplotlib")
+
+
+def _seed_matplotlib_cache():
+    """Copy a pre-baked container fontlist cache into the writable MPLCONFIGDIR."""
+    cache_dir = os.environ.get("MPLCONFIGDIR", "")
+    if not cache_dir:
+        return
+    try:
+        if os.path.isdir(cache_dir) and any(
+            name.startswith("fontlist-") and name.endswith(".json")
+            for name in os.listdir(cache_dir)
+        ):
+            return
+        for src_dir in (os.environ.get("NEURODESK_MPL_CACHE", ""), "/opt/matplotlib-cache"):
+            if not src_dir or not os.path.isdir(src_dir):
+                continue
+            files = [
+                name for name in os.listdir(src_dir)
+                if name.startswith("fontlist-") and name.endswith(".json")
+            ]
+            if not files:
+                continue
+            os.makedirs(cache_dir, exist_ok=True)
+            for name in files:
+                with open(os.path.join(src_dir, name), "rb") as src, open(
+                    os.path.join(cache_dir, name), "wb"
+                ) as dst:
+                    dst.write(src.read())
+            return
+    except Exception:
+        pass
+
+
+_seed_matplotlib_cache()
 # plt.show() with Agg only warns; the figures are sent after the cell.
 warnings.filterwarnings("ignore", message=".*non-interactive.*")
 
@@ -421,6 +455,16 @@ def start_ipython():
 
         def system(self, cmd):
             self.user_ns["_exit_code"] = piped([BASH, "-c", self.var_expand(cmd, depth=1)])
+
+        def enable_gui(self, gui=None):
+            pass
+
+        def enable_matplotlib(self, gui=None):
+            # Figures are rendered with Agg and flushed after each cell by flush_figures().
+            return ("inline", "agg")
+
+        def ask_exit(self):
+            pass
 
     try:
         shell_ = Shell.instance(user_ns=namespace)

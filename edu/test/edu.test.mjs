@@ -209,6 +209,13 @@ test("session.ts guards kernel/hostBuild races and kernel.ts fails explicitly on
 
   const kernelSrc = readFileSync(join(repoRoot, "src", "container", "kernel.ts"), "utf8");
   assert.match(kernelSrc, /No Python interpreter matched:/);
+
+  const kernelPy = readFileSync(join(repoRoot, "src", "container", "kernel.py"), "utf8");
+  assert.match(kernelPy, /def _seed_matplotlib_cache\(\):/);
+  assert.match(kernelPy, /\/opt\/matplotlib-cache/);
+  assert.match(kernelPy, /def enable_gui\(self, gui=None\):/);
+  assert.match(kernelPy, /def enable_matplotlib\(self, gui=None\):/);
+  assert.match(kernelPy, /def ask_exit\(self\):/);
 });
 
 test("built edu/dist bundles local WASM, license notices, [hidden] CSS, and SW placeholder", () => {
