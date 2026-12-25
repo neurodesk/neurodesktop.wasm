@@ -8,6 +8,7 @@ import {
   parseDesktopLayout,
 } from "../../src/desktop-layout.ts";
 import {
+  isHashPinnedImageUrl,
   isStrongEtag,
   parseContentRange,
   RangeFileFs,
@@ -653,4 +654,133 @@ test("PR #6 review hardening: close() aborts reads, 200-to-Range skips to fallba
     "a\\b",
     "a\\`b",
   ]);
+});
+
+test("RangeFileFs: retries transient HTTP 200 and drops If-Range on hash-pinned URL ETag drift", async () => {
+  const image = makeStampedImage(2048, VALID_ID);
+  const hashPinnedUrl = `https://pages.example/images/neurodesktop-${VALID_ID}.erofs`;
+  const mutableUrl = "https://pages.example/images/neurodesktop.erofs";
+
+  assert.equal(isHashPinnedImageUrl(hashPinnedUrl, VALID_ID), true);
+  assert.equal(isHashPinnedImageUrl(hashPinnedUrl, OTHER_ID), false);
+  assert.equal(isHashPinnedImageUrl(mutableUrl, VALID_ID), false);
+  assert.equal(isHashPinnedImageUrl(hashPinnedUrl, undefined), false);
+
+  // 1. Transient HTTP 200 with unchanged ETag (e.g. Fastly/Varnish cache-fill glitch) retries and succeeds.
+  let transientAttempts = 0;
+  let transientCancelled = false;
+  const fsTransient = new RangeFileFs({
+    url: mutableUrl,
+    size: image.byteLength,
+    etag: '"v1"',
+    expectedImageId: VALID_ID,
+    chunkSize: 1024,
+    retryDelaysMs: [1, 1],
+    fetch: async (_input, init) => {
+      transientAttempts++;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      assert.equal(hdrs["if-range"], '"v1"');
+      if (transientAttempts === 1) {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(2048));
+            },
+            cancel() {
+              transientCancelled = true;
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/octet-stream", "content-length": "2048", etag: '"v1"' },
+          },
+        );
+      }
+      return rangeResponse(image, 0, 1023, { etag: '"v1"' });
+    },
+  });
+  assert.deepEqual(await fsTransient.read(0, 16), image.subarray(0, 16));
+  assert.equal(transientAttempts, 2);
+  assert.equal(transientCancelled, true);
+
+  // 2. Hash-pinned v2 URL hitting HTTP 200 from ETag drift drops If-Range on retry and subsequent chunks.
+  const pinnedHeaders: Array<Record<string, string>> = [];
+  let pinnedCancelled = false;
+  const fsPinned = new RangeFileFs({
+    url: hashPinnedUrl,
+    size: image.byteLength,
+    etag: '"old-mtime-etag"',
+    expectedImageId: VALID_ID,
+    chunkSize: 1024,
+    retryDelaysMs: [1, 1],
+    fetch: async (_input, init) => {
+      const hdrs = { ...((init?.headers ?? {}) as Record<string, string>) };
+      pinnedHeaders.push(hdrs);
+      if (hdrs["if-range"] === '"old-mtime-etag"') {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(2048));
+            },
+            cancel() {
+              pinnedCancelled = true;
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/octet-stream", "content-length": "2048", etag: '"new-mtime-etag"' },
+          },
+        );
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(hdrs.range ?? "");
+      assert.ok(match);
+      return rangeResponse(image, Number(match[1]), Number(match[2]), { etag: '"new-mtime-etag"' });
+    },
+  });
+  assert.deepEqual(await fsPinned.read(0, 16), image.subarray(0, 16));
+  assert.deepEqual(await fsPinned.read(1024, 16), image.subarray(1024, 1040));
+  assert.equal(pinnedCancelled, true);
+  assert.equal(pinnedHeaders.length, 3);
+  assert.equal(pinnedHeaders[0]["if-range"], '"old-mtime-etag"');
+  assert.equal(pinnedHeaders[1]["if-range"], undefined);
+  assert.equal(pinnedHeaders[2]["if-range"], undefined);
+
+  // 3. Mutable URL hitting HTTP 200 with a changed ETag fails immediately without retrying.
+  let mutableChangedAttempts = 0;
+  const fsMutableChanged = new RangeFileFs({
+    url: mutableUrl,
+    size: image.byteLength,
+    etag: '"v1"',
+    chunkSize: 1024,
+    retryDelaysMs: [1, 1],
+    fetch: async () => {
+      mutableChangedAttempts++;
+      return new Response(new Uint8Array(2048), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "content-length": "2048", etag: '"v2"' },
+      });
+    },
+  });
+  await assert.rejects(() => fsMutableChanged.read(0, 16), /HTTP 200 instead of 206/);
+  assert.equal(mutableChangedAttempts, 1);
+
+  // 4. HTML HTTP 200 fails immediately without retrying.
+  let html200Attempts = 0;
+  const fsHtml200 = new RangeFileFs({
+    url: hashPinnedUrl,
+    size: image.byteLength,
+    etag: '"v1"',
+    expectedImageId: VALID_ID,
+    chunkSize: 1024,
+    retryDelaysMs: [1, 1],
+    fetch: async () => {
+      html200Attempts++;
+      return new Response("<html>404</html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+  });
+  await assert.rejects(() => fsHtml200.read(0, 16), /HTTP 200 instead of 206/);
+  assert.equal(html200Attempts, 1);
 });
