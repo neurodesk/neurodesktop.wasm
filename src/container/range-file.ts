@@ -42,6 +42,18 @@ export function isStrongEtag(etag: string | null | undefined): etag is string {
   return trimmed.length > 0 && !trimmed.startsWith("W/") && !trimmed.startsWith("w/");
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/** Returns true when `url` is a content-addressed v2 desktop image pinned to `expectedImageId`. */
+export function isHashPinnedImageUrl(url: string, expectedImageId: string | undefined): boolean {
+  if (!expectedImageId || !SHA256_HEX_RE.test(expectedImageId)) return false;
+  try {
+    return new URL(url, "http://localhost").pathname.endsWith(`-${expectedImageId}.erofs`);
+  } catch {
+    return false;
+  }
+}
+
 /** Returns true when `content-type` indicates an HTML page (e.g. SPA 404 fallback). */
 export function isHtmlContentType(header: string | null | undefined): boolean {
   if (!header) return false;
@@ -167,8 +179,9 @@ export class RangeFileFs implements Fs {
   private readonly url: string;
   private readonly size: number;
   private readonly fetch: typeof globalThis.fetch;
-  private readonly etag: string | undefined;
+  private etag: string | undefined;
   private readonly expectedImageId: string | undefined;
+  private readonly immutableUrl: boolean;
   private readonly chunkSize: number;
   private readonly maxCachedChunks: number;
   private readonly retryDelaysMs: readonly number[];
@@ -184,6 +197,7 @@ export class RangeFileFs implements Fs {
     this.fetch = options.fetch;
     this.etag = isStrongEtag(options.etag) ? options.etag.trim() : undefined;
     this.expectedImageId = options.expectedImageId;
+    this.immutableUrl = isHashPinnedImageUrl(this.url, this.expectedImageId);
     this.chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
     this.maxCachedChunks = options.maxCachedChunks ?? DEFAULT_CACHED_CHUNKS;
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
@@ -204,8 +218,6 @@ export class RangeFileFs implements Fs {
     const start = index * this.chunkSize;
     const end = Math.min(this.size, start + this.chunkSize) - 1;
     const expectedLen = end - start + 1;
-    const headers: Record<string, string> = { range: `bytes=${start}-${end}` };
-    if (this.etag) headers["if-range"] = this.etag;
 
     const maxAttempts = this.retryDelaysMs.length + 1;
     let lastError: unknown;
@@ -214,6 +226,8 @@ export class RangeFileFs implements Fs {
       if (this.closed || this.signal.aborted) {
         throw this.signal.reason ?? new DOMException("Range reader closed", "AbortError");
       }
+      const headers: Record<string, string> = { range: `bytes=${start}-${end}` };
+      if (this.etag) headers["if-range"] = this.etag;
       try {
         const response = await this.fetch(this.url, { headers, signal: this.signal });
         if (this.closed || this.signal.aborted) {
@@ -228,9 +242,21 @@ export class RangeFileFs implements Fs {
           const contentLen = contentLenHeader !== null ? Number(contentLenHeader) : undefined;
           if (!isWholeSingleChunk || isHtmlContentType(contentType) || (contentLen !== undefined && contentLen !== expectedLen)) {
             await response.body?.cancel().catch(() => {});
-            throw new NonRetryableRangeError(
-              `HTTP 200 instead of 206 Partial Content for ${this.url} (server ignored Range or image changed).`,
-            );
+            const msg = `HTTP 200 instead of 206 Partial Content for ${this.url} (server ignored Range or image changed).`;
+            if (isHtmlContentType(contentType)) {
+              throw new NonRetryableRangeError(msg);
+            }
+            const responseEtag = response.headers.get("etag")?.trim();
+            if (this.etag) {
+              if (this.immutableUrl) {
+                // Hash-pinned URLs are content-addressed; drop If-Range on retry so CDN/Pages
+                // mtime ETag drift cannot keep forcing HTTP 200 responses.
+                this.etag = undefined;
+              } else if (responseEtag && responseEtag !== this.etag) {
+                throw new NonRetryableRangeError(msg);
+              }
+            }
+            throw new Error(msg);
           }
           const bytes = await readBoundedBytes(response, expectedLen, this.signal);
           if (this.closed || this.signal.aborted) {
