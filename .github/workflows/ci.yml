@@ -32,10 +32,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm
@@ -43,7 +43,7 @@ jobs:
             package-lock.json
             jupyter/package-lock.json
             edu/package-lock.json
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
@@ -67,7 +67,7 @@ jobs:
           npm run smoke:eeg
           python scripts/check-e2e-shards.py
       - name: Cache lmLite self-hosted ML assets
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: jupyter/.cache/lmlite
           key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
@@ -78,7 +78,7 @@ jobs:
           node scripts/check-bundles.mjs
           tar -cf ci-dist.tar -C dist .
       - name: Upload built dist tarball for E2E shards
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ci-dist
           path: ci-dist.tar
@@ -96,11 +96,11 @@ jobs:
       matrix:
         shard: [shard-a, shard-b, shard-c]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Download built dist tarball
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ci-dist
           path: ci-artifact
@@ -125,7 +125,7 @@ jobs:
             "--junitxml=test-artifacts/smoke-${{ matrix.shard }}/junit.xml"
       - name: Upload failure trace and logs
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: smoke-fast-${{ matrix.shard }}-artifacts
           path: test-artifacts/smoke-${{ matrix.shard }}
@@ -155,17 +155,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: |
             package-lock.json
             jupyter/package-lock.json
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
@@ -177,14 +177,14 @@ jobs:
           pip install --retries 5 --timeout 30 -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Cache Playwright Chromium
         id: pw-cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
       - name: Install Playwright Chromium
         run: bash scripts/ci/ensure-playwright-chromium.sh --cache-hit "${{ steps.pw-cache.outputs.cache-hit }}"
       - name: Cache lmLite self-hosted ML assets
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: jupyter/.cache/lmlite
           key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
@@ -219,7 +219,7 @@ jobs:
           python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live
       - name: Upload failure trace and logs
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: smoke-live-vm-artifacts
           path: test-artifacts/smoke-live
