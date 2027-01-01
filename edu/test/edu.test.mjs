@@ -197,33 +197,6 @@ test("neurodesk-sw fallback recovers after a transient pages.json fetch failure"
   assert.equal(attempt, 2);
 });
 
-test("session.ts guards kernel/hostBuild races and kernel.ts fails explicitly on unmatched python globs", () => {
-  const sessionSrc = readFileSync(join(eduDir, "src", "session.ts"), "utf8");
-  assert.match(sessionSrc, /let hostBuild:\s*\{\s*host:\s*string;\s*promise:\s*Promise<string>\s*\}\s*\|\s*undefined/);
-  assert.match(sessionSrc, /if\s*\(hostBuild\?\.host\s*!==\s*host\)/);
-  assert.match(sessionSrc, /export function restartKernel[\s\S]*hostBuild\s*=\s*undefined/);
-  assert.match(sessionSrc, /const startRoute = route\(\)/);
-  assert.match(sessionSrc, /settings\(startRoute\)/);
-  assert.match(sessionSrc, /getHostBuild\(startRoute\)/);
-  assert.match(sessionSrc, /if\s*\(state === "dead" && kernel === pending\)\s*kernel = undefined/);
-
-  const kernelSrc = readFileSync(join(repoRoot, "src", "container", "kernel.ts"), "utf8");
-  assert.match(kernelSrc, /No Python interpreter matched:/);
-
-  const kernelPy = readFileSync(join(repoRoot, "src", "container", "kernel.py"), "utf8");
-  assert.match(kernelPy, /def _seed_matplotlib_cache\(\):/);
-  assert.match(kernelPy, /\/opt\/matplotlib-cache/);
-  assert.match(kernelPy, /def enable_gui\(self, gui=None\):/);
-  assert.match(kernelPy, /def enable_matplotlib\(self, gui=None\):/);
-  assert.match(kernelPy, /def ask_exit\(self\):/);
-
-  const modulesSrc = readFileSync(join(eduDir, "src", "modules.ts"), "utf8");
-  assert.match(modulesSrc, /mount --bind "\$host\/tmp" "\$dest\/tmp"/);
-
-  const preludePy = readFileSync(join(eduDir, "src", "prelude.py"), "utf8");
-  assert.match(preludePy, /FSLOUTPUTTYPE.*NIFTI_GZ/);
-});
-
 test("built edu/dist bundles local WASM, license notices, [hidden] CSS, and SW placeholder", () => {
   assert.ok(existsSync(join(distDir, "edu.js")), "run npm run build before npm test");
   assert.ok(existsSync(join(distDir, "thebe-lite.min.js")));

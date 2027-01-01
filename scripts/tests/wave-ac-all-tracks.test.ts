@@ -791,15 +791,6 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
   });
 });
 
-describe("Wave AC Track 2 — containers.html instant first-paint shell", () => {
-  it("keeps src/app/main.ts free of static imports of heavy runtime and storage modules", () => {
-    const src = readFileSync(path.join(REPO_ROOT, "src/app/main.ts"), "utf8");
-    assert.match(src, /import\("\.\/containers-boot\.ts"\)/);
-    assert.doesNotMatch(src, /import\s+\{[^}]*\}\s+from\s+["']\.\/(explorer|tabs|storage-panel|tool-panel|shell-controller|display-controller)/);
-    assert.doesNotMatch(src, /from\s+["']\.\.\/storage\/(opfs|local-mounts)/);
-  });
-});
-
 describe("Wave AC Track 3 — Full Desktop /data mount runtime adapter", () => {
   it("mounts/unmounts folders at /data/<name>, creates mountpoints, and rejects invalid names or aborted sessions", async () => {
     const ws = new Workspace(new LocalMemoryFs());

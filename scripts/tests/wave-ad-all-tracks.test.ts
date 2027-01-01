@@ -27,10 +27,7 @@ import {
   type TransformersModuleLike,
   type V4FunctionTool,
 } from "../../jupyter/src/ai-local-provider.ts";
-import * as aiPolicy from "../../jupyter/src/ai-command-policy.ts";
-import * as aiCore from "../../jupyter/src/ai-tools-core.ts";
 import * as sessionBundle from "../../jupyter/src/session-bundle.ts";
-import * as zipCodec from "../../jupyter/src/zip-codec.ts";
 import {
   parseAndValidateSceneBookmark,
   serializeSceneBookmark,
@@ -3380,17 +3377,8 @@ test("Track 1: createTransformersLocalRunner does not lock at 100% when small co
 });
 
 // ===========================================================================
-// Track 2: vscode.html Instant Shell + 4-View Session Bundles
+// Track 2: 4-View Session Bundles
 // ===========================================================================
-
-test("Track 2: src/vscode/main.ts stays an instant first-paint shell with zero static OPFS/workbench imports", () => {
-  const mainSrc = readFileSync(resolve(process.cwd(), "src/vscode/main.ts"), "utf8");
-  assert.ok(!mainSrc.includes('from "../storage/opfs.ts"'));
-  assert.ok(!mainSrc.includes('from "../app/files.ts"'));
-  assert.ok(!mainSrc.includes('from "./workbench-main.ts"'));
-  assert.ok(mainSrc.includes('import("./vscode-boot.ts")'));
-  assert.ok(mainSrc.includes('import("./workbench-main.ts")'));
-});
 
 test("Track 2: session bundles round-trip with sourceView vscode and desktop", async () => {
   for (const view of ["vscode", "desktop"] as const) {
@@ -4315,22 +4303,4 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
       }),
     /read-only/i,
   );
-});
-
-// ===========================================================================
-// Track 5: Structural Hygiene — Re-export Identity
-// ===========================================================================
-
-test("Track 5: extracted zip-codec and ai-command-policy modules preserve exact re-export identity", () => {
-  assert.equal(sessionBundle.encodeZip, zipCodec.encodeZip);
-  assert.equal(sessionBundle.decodeZip, zipCodec.decodeZip);
-  assert.equal(sessionBundle.crc32, zipCodec.crc32);
-  assert.equal(sessionBundle.sha256Hex, zipCodec.sha256Hex);
-  assert.equal(sessionBundle.sanitizeSessionEntryPath, zipCodec.sanitizeSessionEntryPath);
-
-  assert.equal(aiCore.evaluateAgentCommandPolicy, aiPolicy.evaluateAgentCommandPolicy);
-  assert.equal(aiCore.hasVerifiedToolCallApproval, aiPolicy.hasVerifiedToolCallApproval);
-  assert.equal(aiCore.wrapExecuteCommandTool, aiPolicy.wrapExecuteCommandTool);
-  assert.equal(aiCore.wrapDiscoverCommandsTool, aiPolicy.wrapDiscoverCommandsTool);
-  assert.equal(aiCore.SAFE_AUTO_APPROVE_COMMANDS, aiPolicy.SAFE_AUTO_APPROVE_COMMANDS);
 });

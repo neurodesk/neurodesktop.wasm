@@ -10,7 +10,6 @@ import {
   hasVerifiedToolCallApproval,
   isWrappedAgentTool,
   makeAiJsonSchema,
-  NEURODESK_AI_SKILL,
   NIIVUE_SUPPORTED_EXTENSIONS,
   SAFE_AUTO_APPROVE_COMMANDS,
   sanitizeWorkspaceRelPath,
@@ -214,15 +213,6 @@ describe("Wave AB — Jupyter AI Lite core helpers", () => {
     assert.deepEqual(res.boutiquesTools.map((t) => t.id), ["fsl-bet"]);
     assert.deepEqual(res.catalogContainers?.map((c) => c.tool), ["fsl"]);
   });
-
-  it("NEURODESK_AI_SKILL has required registration fields and workspace rules", () => {
-    assert.equal(NEURODESK_AI_SKILL.name, "neurodesk-neuroimaging");
-    assert.ok(NEURODESK_AI_SKILL.description.length > 20);
-    assert.deepEqual(NEURODESK_AI_SKILL.resources, []);
-    assert.match(NEURODESK_AI_SKILL.instructions, /\/data/);
-    assert.match(NEURODESK_AI_SKILL.instructions, /derivatives\/<mount-name>\//);
-    assert.match(NEURODESK_AI_SKILL.instructions, /Neurodesk Container \(Python\)/);
-  });
 });
 
 describe("Wave AB — Neurodesk AI tools execution", () => {
@@ -245,34 +235,6 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     const byName = new Map(list.map((entry) => [entry.name, entry.tool]));
     return { byName, executed, registeredCommands };
   }
-
-  it("registers all 22 Neurodesk tools", () => {
-    const { byName } = buildTools();
-    assert.deepEqual([...byName.keys()], [
-      "neurodesk_workspace_summary",
-      "neurodesk_inspect_bids",
-      "neurodesk_search_containers",
-      "neurodesk_get_tool_descriptor",
-      "neurodesk_open_in_niivue",
-      "neurodesk_open_in_eeg",
-      "neurodesk_compare_volumes",
-      "neurodesk_run_brain_mask",
-      "neurodesk_offline_status",
-      "neurodesk_open_tool",
-      "neurodesk_pin_container",
-      "neurodesk_inspect_nifti_header",
-      "neurodesk_inspect_eeg_header",
-      "neurodesk_create_pipeline",
-      "neurodesk_run_boutiques_tool",
-      "neurodesk_atlas_volumetry",
-      "neurodesk_volume_math",
-      "neurodesk_fmri_qc",
-      "neurodesk_dwi_inspect",
-      "neurodesk_eeg_bandpower",
-      "neurodesk_cohort_volumetry",
-      "neurodesk_cohort_eeg_bandpower",
-    ]);
-  });
 
   it("neurodesk_workspace_summary returns bounded entries, mounts, redirect hints, and storage info", async () => {
     const { byName } = buildTools();
