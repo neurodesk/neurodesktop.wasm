@@ -186,6 +186,47 @@ async def _wait_terminal_pattern(page: Page, pattern: re.Pattern[str], deadline:
     )
 
 
+async def _read_vm_serial_log(page: Page, timeout_s: float) -> str:
+    """Captures the VM serial/kernel log (#log), runtime status, and terminal text."""
+    try:
+        return str(
+            await asyncio.wait_for(
+                page.evaluate(
+                    r"""() => {
+                      const serial = document.querySelector('#log')?.textContent || '';
+                      const runtime = document.querySelector('#runtime')?.textContent || '';
+                      const term =
+                        document.querySelector('#terminal .xterm-rows')?.textContent
+                        || document.querySelector('#terminal')?.textContent
+                        || '';
+                      const parts = [];
+                      if (runtime.trim()) parts.push(`=== #runtime ===\n${runtime.trim()}`);
+                      parts.push(`=== #log (VM serial/kernel log) ===\n${serial}`);
+                      if (term.trim()) parts.push(`=== #terminal ===\n${term}`);
+                      return parts.join('\n\n') + '\n';
+                    }"""
+                ),
+                timeout=timeout_s,
+            )
+        )
+    except Exception as exc:
+        return f"<failed to capture VM serial log: {type(exc).__name__}: {exc}>\n"
+
+
+async def _save_vm_serial_log(
+    page: Page | None, trace_dir: Path | None, filename: str, timeout_s: float
+) -> str:
+    if page is None:
+        return ""
+    serial_dump = await _read_vm_serial_log(page, timeout_s)
+    if trace_dir is not None:
+        try:
+            (trace_dir / filename).write_text(serial_dump, encoding="utf-8")
+        except Exception:
+            pass
+    return serial_dump
+
+
 async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container: str) -> None:
     t0 = time.monotonic()
     overall_deadline = t0 + OVERALL_BUDGET_S
@@ -270,66 +311,108 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
 
             context.on("console", on_console)
             context.on("weberror", lambda err: page_errors.append(str(err.error)))
-            page_dl = step_deadline(60.0)
-            page = await _run_bounded(
-                context.new_page(),
-                page_dl,
-                "opening browser page",
-            )
-            log(f"Opening {target_url}…")
-            goto_dl = step_deadline(60.0)
-            await _run_bounded(
-                page.goto(
-                    target_url,
-                    wait_until="domcontentloaded",
-                    timeout=_remaining_ms(goto_dl, "page.goto"),
-                ),
-                goto_dl,
-                "page.goto",
-            )
-
-            log("Waiting for container runtime + Display button + xterm shell…")
-            btn_dl = step_deadline(180.0)
-            await _run_bounded(
-                page.locator("#show-display").wait_for(
-                    state="visible",
-                    timeout=_remaining_ms(btn_dl, "waiting for #show-display"),
-                ),
-                btn_dl,
-                "waiting for #show-display",
-            )
-            ta_dl = step_deadline(120.0)
-            await _run_bounded(
-                page.locator("#terminal .xterm-helper-textarea").first.wait_for(
-                    state="attached",
-                    timeout=_remaining_ms(ta_dl, "waiting for xterm textarea"),
-                ),
-                ta_dl,
-                "waiting for xterm textarea",
-            )
-
-            # Echo-proof readiness probe: typed text contains split args, output concatenates them.
+            max_boot_attempts = 2
             ready_re = re.compile(r"ND_X11_SHELL_READY")
-            ready_deadline = step_deadline(120.0)
-            shell_ok = False
-            while time.monotonic() < ready_deadline:
-                await _type_in_xterm(
-                    page,
-                    "printf '%s%s\\n' ND_X11_SHELL _READY",
-                    min(ready_deadline, step_deadline(30.0)),
-                )
-                try:
-                    await _wait_terminal_pattern(
-                        page,
-                        ready_re,
-                        min(ready_deadline, step_deadline(15.0)),
+            for boot_attempt in range(1, max_boot_attempts + 1):
+                if boot_attempt > 1:
+                    log(
+                        f"Retrying VM boot (attempt {boot_attempt}/{max_boot_attempts}) "
+                        "after transient container shell readiness timeout…"
                     )
-                    shell_ok = True
+                    if page is not None:
+                        try:
+                            await _run_bounded(
+                                page.close(),
+                                step_deadline(15.0),
+                                "closing page before boot retry",
+                            )
+                        except Exception:
+                            pass
+                        page = None
+
+                page_dl = step_deadline(60.0)
+                page = await _run_bounded(
+                    context.new_page(),
+                    page_dl,
+                    "opening browser page",
+                )
+                log(f"Opening {target_url} (boot attempt {boot_attempt}/{max_boot_attempts})…")
+                goto_dl = step_deadline(60.0)
+                await _run_bounded(
+                    page.goto(
+                        target_url,
+                        wait_until="domcontentloaded",
+                        timeout=_remaining_ms(goto_dl, "page.goto"),
+                    ),
+                    goto_dl,
+                    "page.goto",
+                )
+
+                log("Waiting for container runtime + Display button + xterm shell…")
+                try:
+                    btn_dl = step_deadline(180.0)
+                    await _run_bounded(
+                        page.locator("#show-display").wait_for(
+                            state="visible",
+                            timeout=_remaining_ms(btn_dl, "waiting for #show-display"),
+                        ),
+                        btn_dl,
+                        "waiting for #show-display",
+                    )
+                    ta_dl = step_deadline(120.0)
+                    await _run_bounded(
+                        page.locator("#terminal .xterm-helper-textarea").first.wait_for(
+                            state="attached",
+                            timeout=_remaining_ms(ta_dl, "waiting for xterm textarea"),
+                        ),
+                        ta_dl,
+                        "waiting for xterm textarea",
+                    )
+
+                    # Echo-proof readiness probe: typed text contains split args, output concatenates them.
+                    ready_deadline = step_deadline(120.0)
+                    shell_ok = False
+                    while time.monotonic() < ready_deadline:
+                        await _type_in_xterm(
+                            page,
+                            "printf '%s%s\\n' ND_X11_SHELL _READY",
+                            min(ready_deadline, step_deadline(30.0)),
+                        )
+                        try:
+                            await _wait_terminal_pattern(
+                                page,
+                                ready_re,
+                                min(ready_deadline, step_deadline(15.0)),
+                            )
+                            shell_ok = True
+                            break
+                        except TimeoutError:
+                            pass
+                    if not shell_ok:
+                        raise TimeoutError("Container shell did not execute the readiness probe.")
                     break
-                except TimeoutError:
-                    pass
-            if not shell_ok:
-                raise TimeoutError("Container shell did not execute the readiness probe.")
+                except TimeoutError as exc:
+                    serial_dump = await _save_vm_serial_log(
+                        page,
+                        trace_dir,
+                        f"x11-browser-vm-serial-attempt{boot_attempt}.log",
+                        teardown_timeout,
+                    )
+                    if trace_dir is not None:
+                        try:
+                            (trace_dir / "x11-browser-vm-serial.log").write_text(
+                                serial_dump, encoding="utf-8"
+                            )
+                        except Exception:
+                            pass
+                    tail = serial_dump.strip()[-800:]
+                    log(
+                        f"Container shell readiness attempt {boot_attempt}/{max_boot_attempts} timed out: {exc}"
+                        + (f"\nVM serial log tail:\n{tail}" if tail else "")
+                    )
+                    if boot_attempt < max_boot_attempts and (overall_deadline - time.monotonic()) > 30.0:
+                        continue
+                    raise
             log("Container shell ready.")
 
             log("Clicking #show-display to boot real Xorg + Openbox on virtio-gpu…")
@@ -535,6 +618,12 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                         )
                     except Exception:
                         pass
+                    await _save_vm_serial_log(
+                        page,
+                        trace_dir,
+                        "x11-browser-vm-serial.log",
+                        teardown_timeout,
+                    )
                 try:
                     (trace_dir / "x11-browser-errors.txt").write_text(
                         "\n".join([
