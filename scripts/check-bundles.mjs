@@ -742,6 +742,20 @@ for (const pat of requiredHostStartupPatterns) {
     process.exit(1);
   }
 }
+const requiredHostOfflineChunkPatterns = [
+  { label: "workspace-usage-*.js", re: /^assets\/workspace-usage-[^/]+\.js$/ },
+  { label: "offline-readiness-*.js", re: /^assets\/offline-readiness-[^/]+\.js$/ },
+  { label: "workshop-link-dialog-*.js", re: /^assets\/workshop-link-dialog-[^/]+\.js$/ },
+  { label: "session-bundle-*.js", re: /^assets\/session-bundle-[^/]+\.js$/ },
+  { label: "session-dialog-*.js", re: /^assets\/session-dialog-[^/]+\.js$/ },
+  { label: "tutorials-data-*.js", re: /^assets\/tutorials-data-[^/]+\.js$/ },
+];
+for (const pat of requiredHostOfflineChunkPatterns) {
+  if (![...hostManifestPaths].some((p) => pat.re.test(p))) {
+    console.error(`Host precache manifest missing required offline action chunk matching ${pat.label}`);
+    process.exit(1);
+  }
+}
 // Verify the built host precache covers 100% of default-boot startup graphs (zero missing URLs).
 for (const bootPage of requiredHostBootFiles) {
   const html = readFileSync(resolve(distDir, bootPage), "utf8");
