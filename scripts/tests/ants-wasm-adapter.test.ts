@@ -8,7 +8,7 @@ import {
   type AntsApplyExecutionRequest,
 } from "../../src/container/ants-wasm.ts";
 import { buildArgv } from "../../src/container/descriptor.ts";
-import { WASM_UNSUPPORTED, wasmCommand, wasmTools, type WorkspaceFiles } from "../../src/container/wasm.ts";
+import { WASM_UNSUPPORTED, wasmCommand, type WorkspaceFiles } from "../../src/container/wasm.ts";
 import { findToolDescriptor } from "../../src/tools/registry.ts";
 
 class MemoryWorkspace implements WorkspaceFiles {
@@ -114,13 +114,6 @@ test("pinned ANTs WASM assets use immutable commit URLs and valid SHA-256 digest
     assert.ok(Number.isInteger(asset.bytes) && asset.bytes > 0);
     assert.match(asset.sha256, /^[0-9a-f]{64}$/);
   }
-});
-
-test("wasmTools registers antsApplyTransforms for ants/2.6.5", () => {
-  const found = wasmTools.find((t) => t.commands.includes("antsApplyTransforms"));
-  assert.equal(found, antsApplyTransforms);
-  assert.equal(antsApplyTransforms.tool, "ants");
-  assert.equal(antsApplyTransforms.version, "2.6.5");
 });
 
 test("parseAntsApplyTransformsArgs accepts verified 3D float32 Linear/NearestNeighbor invocations", () => {

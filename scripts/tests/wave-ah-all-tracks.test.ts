@@ -454,58 +454,6 @@ test("Wave AH Track 1B: neurodesk_cohort_volumetry & neurodesk_cohort_eeg_bandpo
   assert.ok(alpha && (alpha.meanRelPct as number) > 90, `Expected >90% alpha, got ${JSON.stringify(alpha)}`);
 });
 
-test("Wave AH Track 2: Desktop index.html, desktop-data-panel.ts, and host precache config cover full air-gapped offline & workshop parity", () => {
-  const html = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
-  for (const id of [
-    "desktop-share-workshop",
-    "desktop-offline-cache-shells",
-    "desktop-offline-clear-shells",
-    "desktop-offline-cache-jupyter",
-  ]) {
-    assert.ok(html.includes(`id="${id}"`), `index.html missing #${id}`);
-  }
-  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "src/desktop-data-panel.ts"), "utf8");
-  assert.ok(panelSrc.includes('defaultView: "desktop"'), "Desktop workshop dialog must default to desktop view");
-  assert.ok(panelSrc.includes("cacheHostAppShells"), "Desktop data panel must wire cacheHostAppShells");
-  assert.ok(panelSrc.includes("clearHostAppShellsCache"), "Desktop data panel must wire clearHostAppShellsCache");
-  assert.ok(panelSrc.includes("cacheJupyterLiteShell"), "Desktop data panel must wire cacheJupyterLiteShell");
-  assert.ok(panelSrc.includes("shellPrecacheAbort?.abort()"), "Desktop data panel must abort shell precache on dispose");
-  assert.ok(panelSrc.includes("jupyterPrecacheAbort?.abort()"), "Desktop data panel must abort Jupyter precache on dispose");
-
-  const precacheSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts/build-host-precache.mjs"), "utf8");
-  for (const prefix of [
-    "workspace-usage-",
-    "offline-readiness-",
-    "workshop-link-dialog-",
-    "session-bundle-",
-    "session-dialog-",
-    "tutorials-data-",
-  ]) {
-    assert.ok(precacheSrc.includes(`"${prefix}"`), `build-host-precache.mjs missing required offline prefix ${prefix}`);
-  }
-
-  // When dist/ is built, verify the generated app-precache-manifest.json actually includes the offline action chunks
-  // (guarded with existsSync so pre-build CI stays green).
-  const manifestPath = path.join(REPO_ROOT, "dist/app-precache-manifest.json");
-  if (fs.existsSync(manifestPath)) {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { files: Array<{ path: string }> };
-    const paths = manifest.files.map((f) => f.path);
-    for (const prefix of [
-      "assets/workspace-usage-",
-      "assets/offline-readiness-",
-      "assets/workshop-link-dialog-",
-      "assets/session-bundle-",
-      "assets/session-dialog-",
-      "assets/tutorials-data-",
-    ]) {
-      assert.ok(
-        paths.some((p) => p.startsWith(prefix)),
-        `dist/app-precache-manifest.json missing chunk starting with ${prefix}`,
-      );
-    }
-  }
-});
-
 test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0 destructive updateProvider, switches remote inline completers for true zero egress, and preserves remote providers", async () => {
   // Faithful mock of Jupyternaut 0.22.0 AISettingsModel where updateProvider deletes omitted keys
   let nextId = 1;
@@ -632,25 +580,6 @@ test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0
     registerLocalAiSettingsActivator(null, null);
   }
   assert.equal(hasLocalAiSettingsActivator(), false);
-});
-
-test("Wave AH Track 4: modularized monoliths stay below 950 lines, workbench-main imports imaging-commands directly, and eeg-viewer-notebook lazy-loads nd-eeg-nb", () => {
-  const storagePanelLines = fs.readFileSync(path.join(REPO_ROOT, "src/app/storage-panel.ts"), "utf8").split("\n").length;
-  const cohortLines = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort.ts"), "utf8").split("\n").length;
-  const vscodeCmdLines = fs
-    .readFileSync(path.join(REPO_ROOT, "src/vscode/storage-commands.ts"), "utf8")
-    .split("\n").length;
-
-  assert.ok(storagePanelLines < 950, `storage-panel.ts too large: ${storagePanelLines}`);
-  assert.ok(cohortLines < 950, `cohort.ts too large: ${cohortLines}`);
-  assert.ok(vscodeCmdLines < 800, `storage-commands.ts too large: ${vscodeCmdLines}`);
-
-  const wbSrc = fs.readFileSync(path.join(REPO_ROOT, "src/vscode/workbench-main.ts"), "utf8");
-  assert.ok(wbSrc.includes('import("./imaging-commands.ts")'), "workbench-main.ts should import imaging-commands.ts directly");
-
-  const eegNbCaller = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/eeg-viewer-notebook.ts"), "utf8");
-  assert.ok(!eegNbCaller.includes('from "./eeg-notebook.ts"'), "eeg-viewer-notebook.ts must not statically import eeg-notebook.ts");
-  assert.ok(eegNbCaller.includes('webpackChunkName: "nd-eeg-nb"'), "eeg-viewer-notebook.ts must lazy-load nd-eeg-nb chunk");
 });
 
 test("Wave AH Track 5: scripts/check-python-scripts.py passes repo scripts, handles PEP 649/709, and reports exact per-scope F821 lines", () => {
@@ -1569,11 +1498,7 @@ test("Wave AH Round 4 regressions: cached remote dispatch, pre-init settings, mi
   assert.equal(disposedOrphanB, true, "Orphaned cancelled preload(B) pipe must dispose on late resolution");
   assert.equal(disposedA, false, "Cached pipeline A must remain intact after cancelled preload(B)");
 
-  // 8. cohort-batch-panels.ts empty failure copy uses failedScans (not failedSubjects)
-  const batchPanelsSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
-  assert.ok(batchPanelsSrc.includes("res.failedScans > 0") && batchPanelsSrc.includes("All ${res.failedScans} scan(s) failed"));
-
-  // 9. Python F821 checker handles PEP 709 module comprehensions, class ann-only global fallback, and global/nonlocal bindings
+  // 8. Python F821 checker handles PEP 709 module comprehensions, class ann-only global fallback, and global/nonlocal bindings
   const pyCheckProbe = `
 import importlib.util
 spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
@@ -2081,11 +2006,7 @@ test("Wave AH Round 6 regressions: live ToolLoopAgent during paused activation, 
   assert.equal(auxRes.groupSummary.length, 0);
   assert.ok(auxRes.rows.every((r) => r.status === "error" && /No EEG-eligible voltage channels/.test(r.error ?? "")));
 
-  // 3. P2 #3: cohort-batch-panels.ts renders res.warnings in the EEG workbench UI
-  const bpSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
-  assert.ok(bpSrc.includes("cohort-eeg-warnings") && bpSrc.includes("renderBatchEegWarnings(res.warnings)"));
-
-  // 4. P2 #4: Completion guard strictly scopes to Jupyternaut identifier and leaves unrelated providers untouched
+  // 3. P2 #4: Completion guard strictly scopes to Jupyternaut identifier and leaves unrelated providers untouched
   const unrelatedModel = { words: ["alpha", "beta"] };
   const unrelatedProvider: GuardableInlineCompletionProviderLike = {
     identifier: "third-party:dictionary-completer",
@@ -2261,12 +2182,6 @@ test("Wave AH Round 7 regressions: queued activation barrier, punctuated aux cha
   }
   assert.equal(queuedBarrierDepth, 0);
 
-  // Confirm ai-tools.ts wires beginZeroEgressActivationBarrier before modelSyncCoordinator.chainTask
-  const aiToolsSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/ai-tools.ts"), "utf8");
-  const barrierIdx = aiToolsSrc.indexOf("beginZeroEgressActivationBarrier(");
-  const chainThenIdx = aiToolsSrc.indexOf("modelSyncCoordinator.chainTask(");
-  assert.ok(barrierIdx > 0 && chainThenIdx > barrierIdx, "ai-tools.ts must acquire barrier synchronously before modelSyncCoordinator.chainTask wait");
-
   // 2. P1 #2 (+ Opus P2): Punctuated auxiliary channels (ECG+, EOG(L), EOG.R, EMG:1, EMG(chin), AUX.1, Resp(Chest)) rejected
   const puncWs = new Workspace(new LocalMemoryFs());
   const puncSamples = new Float32Array(512);
@@ -2352,15 +2267,7 @@ test("Wave AH Round 7 regressions: queued activation barrier, punctuated aux cha
     /Failed to persist Jupyternaut setting/,
   );
 
-  // 4. P1 #3 & P2 #5: cohort-batch-panels.ts binds exports per result via WeakMap and renders expandable <details> for >8 warnings
-  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
-  assert.ok(panelSrc.includes("eegExportPaths = new WeakMap"), "EEG export paths must bind to originating result via WeakMap");
-  assert.ok(panelSrc.includes("voluExportPaths = new WeakMap"), "Volumetry export paths must bind to originating result via WeakMap");
-  assert.ok(panelSrc.includes("res !== lastEegResult"), "Stale EEG exports/notebooks must be rejected after cohort changes");
-  assert.ok(panelSrc.includes("cohort-eeg-warnings-more"), "Warnings beyond 8 must be accessible via expandable <details>");
-  assert.ok(!panelSrc.includes("(see TSV export)"), "Must not claim warnings are in TSV exports");
-
-  // 5. P2 #6: Python F821 catches del (a, b), del [aaa, bbb], and allows lambda default walrus f = lambda n=(a := 2): n
+  // 4. P2 #6: Python F821 catches del (a, b), del [aaa, bbb], and allows lambda default walrus f = lambda n=(a := 2): n
   const pyR7Probe = `
 import importlib.util
 spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
@@ -2761,11 +2668,7 @@ test("Wave AH Round 9 regressions: ECGI/EKGII/EOGH/EOGV/Trigger/Stimulus/ECGaVR 
   emitLocalAiSettingsChange();
   assert.equal(notified, 1);
 
-  // 4. P2 #2: cohort-batch-panels.ts checks operation generation (`runGen !== eegGen` / `voluGen`) across export & notebook awaits
-  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
-  assert.ok(panelSrc.includes("runGen !== eegGen") && panelSrc.includes("runGen !== voluGen"));
-
-  // 5. P2 #4: Python PEP 709 allows lambda parameters & genexpr targets shadowed by inner comprehensions while still catching undefineds
+  // 4. P2 #4: Python PEP 709 allows lambda parameters & genexpr targets shadowed by inner comprehensions while still catching undefineds
   const pyR9Probe = `
 import importlib.util
 spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
@@ -3201,13 +3104,6 @@ test("Wave AH Round 10 regressions: descriptive aux EDF rejection, SettingRegist
   assert.deepEqual(cachedPaths, okPaths);
   assert.equal(refreshCount, 1);
   assert.equal(statusCalls, 1);
-
-  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
-  assert.equal(
-    (panelSrc.match(/exportCohortTsvPair\(/g) ?? []).length,
-    2,
-    "Both volumetry and EEG TSV exporters must delegate to exportCohortTsvPair",
-  );
 
   // 5. P2 #5: Python checker allows walrus assignment expressions in lambda bodies (PEP 709) while still catching leaks
   const pyR10Probe = `

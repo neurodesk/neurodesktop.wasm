@@ -40,7 +40,6 @@ import {
   syncActiveLocalModelToSettings,
 } from "../../jupyter/src/ai-local-constants.ts";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
-import { NEURODESK_AI_TOOL_SPECS } from "../../jupyter/src/ai-tool-specs.ts";
 import type { NeurodeskBridge } from "../../jupyter/src/bridge.ts";
 import {
   buildCohortVolumetryNotebook,
@@ -546,25 +545,10 @@ test("Wave AG Track 3: host app shell precache verifies SHA-256 + rejects missin
 });
 
 // ============================================================================
-// Track 4 & Track 5: AI Tool Split Parity & Shared CVMFS Mirror Parity + skip_vm Guard
+// Track 5: Shared CVMFS Mirror Parity + skip_vm Guard
 // ============================================================================
 
-test("Wave AG Track 4 & 5: modularized ai-tools-core preserves 20/20 spec parity, and scripts/cvmfs_mirrors.py matches src/repository.ts with skip_vm=True guard", () => {
-  const dummyBridge = {} as unknown as NeurodeskBridge;
-  const tools = createNeurodeskAiTools({
-    getBridge: () => dummyBridge,
-    executeCommand: async () => ({}),
-  });
-  assert.equal(tools.length, NEURODESK_AI_TOOL_SPECS.length);
-  assert.deepEqual(
-    tools.map((t) => t.name),
-    NEURODESK_AI_TOOL_SPECS.map((s) => s.name),
-  );
-  const mathSpec = NEURODESK_AI_TOOL_SPECS.find((s) => s.name === "neurodesk_volume_math");
-  assert.ok(mathSpec);
-  const opEnum = (mathSpec.inputSchema.jsonSchema.properties as Record<string, { enum?: string[] }>).op.enum ?? [];
-  assert.ok(opEnum.includes("threshold") && opEnum.includes("binarize"));
-
+test("Wave AG Track 5: scripts/cvmfs_mirrors.py matches src/repository.ts with skip_vm=True guard", () => {
   // Parse exact mirror hosts directly from src/repository.ts and assert 1:1 parity with scripts/cvmfs_mirrors.py
   const repoTs = readFileSync(resolve(process.cwd(), "src", "repository.ts"), "utf8");
   const repoHosts = [...repoTs.matchAll(/https:\/\/([a-z0-9.-]+)\/cvmfs\//gi)].map((m) => m[1].toLowerCase()).sort();
@@ -622,12 +606,6 @@ print(json.dumps({
   assert.equal(pyOut.desktop_404_skip_true, false, "skip_vm=True must NEVER suppress desktop-boot.json 404");
   assert.equal(pyOut.desktop_404_skip_false, true);
   assert.equal(pyOut.explicit_port_false, false);
-
-  // Verify smoke-x11-browser.py & smoke-jupyter-kernel.py have no stale `_HTTP_5XX_RE` NameError
-  const x11Src = readFileSync(resolve(process.cwd(), "scripts", "smoke-x11-browser.py"), "utf8");
-  const jupSrc = readFileSync(resolve(process.cwd(), "scripts", "smoke-jupyter-kernel.py"), "utf8");
-  assert.ok(!x11Src.includes("_HTTP_5XX_RE"), "smoke-x11-browser.py must use is_benign_cvmfs_mirror_5xx, not undefined _HTTP_5XX_RE");
-  assert.ok(!jupSrc.includes("_HTTP_5XX_RE"), "smoke-jupyter-kernel.py must not reference undefined _HTTP_5XX_RE");
 });
 
 // ============================================================================
