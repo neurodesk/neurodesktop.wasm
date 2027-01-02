@@ -45,6 +45,10 @@ jobs:
           npm --prefix jupyter ci
           pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Typecheck, unit tests, and E2E shard partition check
+        # PRs already run these checks in ci.yml before merge, and `npm run build`
+        # still runs `tsc --noEmit` followed by the `verify` job on the packaged artifact.
+        # Keep the full check suite enabled for manual workflow_dispatch runs.
+        if: github.event_name == 'workflow_dispatch'
         run: |
           npm --prefix jupyter run check
           npm run check
@@ -134,6 +138,7 @@ jobs:
   deploy:
     needs: [build, verify]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
